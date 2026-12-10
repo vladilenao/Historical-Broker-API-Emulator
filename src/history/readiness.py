@@ -493,9 +493,16 @@ def _cluster_issues(cards, segments, usable_from, context: _Context) -> list[Iss
         return []
     issues: list[Issue] = []
     unmapped = [row for row in repository.unmapped(version)
-                if row["instrument"] in names and row["reason"] in {"no_card", "ambiguous"}]
+                if row["instrument"] in names
+                and row["reason"] in {"no_card", "ambiguous", "uid_mismatch"}]
+    reasons = {
+        "no_card": "нет карточки",
+        "ambiguous": "карточек несколько",
+        "uid_mismatch": "uid ClusterSource расходится с карточкой по secid и дате "
+                        "(подробности — GET /api/v1/cluster-import/status)",
+    }
     for row in unmapped:
-        reason = "нет карточки" if row["reason"] == "no_card" else "карточек несколько"
+        reason = reasons[row["reason"]]
         issues.append(Issue(
             WARNING, "CLUSTER_BARS_UNMAPPED",
             f"кластерные бары {row['secid']} ({row['first_day']} — {row['last_day']}, "

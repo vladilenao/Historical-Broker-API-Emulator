@@ -912,6 +912,16 @@ paths:
                         last_day: "2024-03-19"
                         bars: 8730
                         hint: "historical-broker instrument sync --ticker SiH4 --type future"
+                    uid_mismatches:
+                      - instrument: Si_CONTINUOUS
+                        secid: SiH6
+                        cluster_source_uid: uid-sih6-2026
+                        cluster_source_uid_ticker: SiH6
+                        card_uid_by_secid: uid-sih6-2016
+                        card_by_secid_reason: null
+                        first_day: "2016-01-11"
+                        last_day: "2016-03-16"
+                        bars: 6120
                 disabled:
                   value: {enabled: false}
 
@@ -3074,6 +3084,35 @@ components:
         pairs:
           type: array
           items: {$ref: "#/components/schemas/ClusterImportPair"}
+        uid_mismatches:
+          type: array
+          description: |
+            Бары, у которых `uid` ClusterSource расходится с карточкой эмулятора по `secid`
+            и торговой дате (или с тикером и датами обращения карточки этого UID). Такие
+            бары не видны при чтении: эмулятор не выбирает, кто прав.
+          items:
+            type: object
+            required: [instrument, secid, cluster_source_uid, cluster_source_uid_ticker,
+                       card_uid_by_secid, card_by_secid_reason, first_day, last_day, bars]
+            properties:
+              instrument: {type: string}
+              secid: {type: string, nullable: true}
+              cluster_source_uid: {type: string, description: uid из бара ClusterSource.}
+              cluster_source_uid_ticker:
+                type: string
+                nullable: true
+                description: Тикер карточки эмулятора с этим UID; null — такой карточки нет.
+              card_uid_by_secid:
+                type: string
+                nullable: true
+                description: UID карточки по secid и дате первого расходящегося бара.
+              card_by_secid_reason:
+                type: string
+                nullable: true
+                enum: [no_card, ambiguous, no_secid, null]
+              first_day: {type: string, format: date}
+              last_day: {type: string, format: date}
+              bars: {type: integer}
         unmapped:
           type: array
           description: secid, бары которых сохранены, но не сопоставлены UID и потому не видны при чтении.
@@ -3110,15 +3149,23 @@ components:
       additionalProperties: false
       description: |
         Закрытый бар ClusterSource (SPEC-0017, схема `ClusterBar` в
-        cluster-source-read.openapi.yaml) без `_links`. Эмулятор хранит и отдаёт его
-        без изменений; описание полей — в контракте ClusterSource.
+        cluster-source-read.openapi.yaml 1.1.0) без `_links`. Эмулятор хранит и отдаёт
+        его без изменений; описание полей — в контракте ClusterSource. `uid` (1.1.0,
+        SPEC-0018 G-8) необязателен: бары, импортированные из ответов 1.0.0, его не несут.
       required: [instrument, secid, timeframe, open_time, revision, quality, quality_reasons,
                  classifier_version, open, high, low, close, volume, delta, level_step,
                  poc_price, poc_body_pos, poc_bar_pos, label, kind, direction, grade,
                  none_reason, gap_levels, super, delta_effect, delta_peak_pos]
       properties:
         instrument: {type: string, description: Ключ хранения ClusterSource.}
-        secid: {type: string, nullable: true, description: Тикер биржи дня бара; по нему бар сопоставлен с UID.}
+        secid: {type: string, nullable: true, description: Тикер биржи дня бара; запасной ключ сопоставления с UID.}
+        uid:
+          type: string
+          nullable: true
+          description: |
+            T-Invest instrument_uid инструмента `secid` по данным ClusterSource. Если есть —
+            главный ключ сопоставления; `secid` и дата бара его сверяют. Бар, чей `uid`
+            расходится со сверкой, по UID не отдаётся (`uid_mismatches` статуса импорта).
         timeframe: {$ref: "#/components/schemas/ClusterBarInterval"}
         open_time: {type: string, format: date-time, description: Начало бара, ISO 8601 UTC с Z, как у ClusterSource.}
         revision: {type: string, enum: [preliminary, final]}

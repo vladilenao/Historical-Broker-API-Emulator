@@ -17,7 +17,13 @@ from fastapi.testclient import TestClient
 from src.api.app import create_app
 from src.api.deps import ApiDeps
 from src.cluster_import.client import ClusterSourceClient, ClusterSourceError
-from src.cluster_import.mapping import AMBIGUOUS, NO_CARD, NO_SECID, InstrumentMatcher
+from src.cluster_import.mapping import (
+    AMBIGUOUS,
+    NO_CARD,
+    NO_SECID,
+    UID_MISMATCH,
+    InstrumentMatcher,
+)
 from src.cluster_import.service import (
     BACKFILLING,
     BLOCKED,
@@ -56,11 +62,16 @@ def iso(moment: datetime) -> str:
     return moment.strftime("%Y-%m-%dT%H:%M:%S.000000Z")
 
 
+_NO_UID = object()
+
+
 def bar(instrument: str, secid: str | None, open_time: datetime, *, timeframe: str = "5m",
         label: str = "DU1", revision: str = "final", quality: str = "ok",
-        close: float = 101.0, version: str = VERSION) -> dict:
+        close: float = 101.0, version: str = VERSION, uid: object = _NO_UID) -> dict:
+    """Бар контракта 1.0.0 (без ``uid``); ``uid=`` — бар контракта 1.1.0."""
     strong = label != "NONE"
-    return {
+    extra = {} if uid is _NO_UID else {"uid": uid}
+    return extra | {
         "instrument": instrument,
         "secid": secid,
         "timeframe": timeframe,
@@ -433,6 +444,58 @@ def test_share_prefers_main_board_and_refuses_to_guess():
     assert twins.match("share", "SBER", datetime(2026, 1, 12, 7)).reason == AMBIGUOUS
 
 
+def test_cluster_source_uid_is_the_primary_key_and_secid_date_is_the_check():
+    old = _contract("uid-sih6-2016", "SiH6", "2015-03-16 07:00:00", "2016-03-17 15:00:00")
+    new = _contract("uid-sih6-2026", "SiH6", "2025-03-17 07:00:00", "2026-03-19 15:00:00")
+    matcher = InstrumentMatcher([old, new, _share("uid-a", class_code="X"),
+                                 _share("uid-b", class_code="Y")])
+    bar_2026 = datetime(2026, 1, 12, 7)
+    futures = "continuous_futures"
+    # uid совпадает со сверкой по secid и дате.
+    assert matcher.match(futures, "SiH6", bar_2026, "uid-sih6-2026").uid == "uid-sih6-2026"
+    # uid снимает неоднозначность, которую secid не решает.
+    assert matcher.match("share", "SBER", bar_2026, "uid-b").uid == "uid-b"
+    # ClusterSource хранит secid → uid без даты: uid нового контракта на баре 2016 года.
+    stale = matcher.match(futures, "SiH6", datetime(2016, 1, 12, 7), "uid-sih6-2026")
+    assert (stale.uid, stale.reason) == (None, UID_MISMATCH)
+    # Карточка с uid ClusterSource — другой тикер.
+    other = matcher.match(futures, "SiM6", bar_2026, "uid-sih6-2026")
+    assert (other.uid, other.reason) == (None, UID_MISMATCH)
+    # Карточки с таким uid нет — бар ждёт её, как и без uid.
+    assert matcher.match(futures, "SiH6", datetime(2020, 1, 12, 7), "uid-x").reason == NO_CARD
+    # uid null или нет поля (ответ 1.0.0) — запасной путь по secid и дате.
+    assert matcher.match(futures, "SiH6", bar_2026, None).uid == "uid-sih6-2026"
+
+
+def test_uid_mismatch_is_hidden_and_shown_in_status(tmp_path):
+    cards = (
+        _contract("uid-sih6-2016", "SiH6", "2015-03-16 07:00:00", "2016-03-17 15:00:00"),
+        _contract("uid-sih6-2026", "SiH6", "2025-03-17 07:00:00", "2026-03-19 15:00:00"),
+    )
+    path, conn = _setup(tmp_path, instruments=list(cards))
+    fake = FakeClusterSource({"Si_CONTINUOUS": "continuous_futures"})
+    good, bad = datetime(2026, 1, 19, 7), datetime(2026, 1, 19, 7, 5)
+    fake.put(bar("Si_CONTINUOUS", "SiH6", good, uid="uid-sih6-2026"),
+             bar("Si_CONTINUOUS", "SiH6", bad, uid="uid-sih6-2016"))
+    service = _service(path, fake, instruments=("Si_CONTINUOUS",),
+                       start=datetime(2026, 1, 18))
+    service.run_cycle()
+    with TestClient(_app(conn, path, service)) as client:
+        visible = _read(client, uid="uid-sih6-2026")
+        assert [item["open_time"] for item in visible["bars"]] == [iso(good)]
+        assert visible["bars"][0]["uid"] == "uid-sih6-2026"
+        assert _read(client, uid="uid-sih6-2016")["count"] == 0
+        status = client.get("/api/v1/cluster-import/status").json()
+    assert [row["reason"] for row in status["unmapped"]] == [UID_MISMATCH]
+    assert status["uid_mismatches"] == [{
+        "instrument": "Si_CONTINUOUS", "secid": "SiH6",
+        "cluster_source_uid": "uid-sih6-2016", "cluster_source_uid_ticker": "SiH6",
+        "card_uid_by_secid": "uid-sih6-2026", "card_by_secid_reason": None,
+        "first_day": "2026-01-19", "last_day": "2026-01-19", "bars": 1,
+    }]
+    conn.close()
+
+
 def test_bar_without_card_waits_and_late_card_does_not_change_old_snapshot(tmp_path):
     path, conn = _setup(tmp_path, instruments=())
     fake = FakeClusterSource({"Si_CONTINUOUS": "continuous_futures"})
@@ -587,8 +650,10 @@ def test_openapi_describes_cluster_bar_operations(tmp_path):
     for route in ("/api/v1/cluster-bars", "/api/v1/cluster-bars/coverage",
                   "/api/v1/cluster-import/status"):
         assert spec["paths"][route]["get"]["x-status"] == "implemented"
-    required = spec["components"]["schemas"]["ClusterBar"]["required"]
-    assert set(required) == set(bar("SBER", "SBER", NOW)) - {"_links"}
+    schema = spec["components"]["schemas"]["ClusterBar"]
+    # uid (ClusterSource 1.1.0) необязателен: ответы 1.0.0 без него валидны.
+    assert set(schema["required"]) == set(bar("SBER", "SBER", NOW)) - {"_links"}
+    assert set(schema["properties"]) == set(bar("SBER", "SBER", NOW, uid="u")) - {"_links"}
     conn.close()
 
 

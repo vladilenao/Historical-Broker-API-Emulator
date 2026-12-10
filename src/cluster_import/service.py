@@ -415,6 +415,20 @@ class ClusterImportService:
                 kind = "share" if self._types.get(row["instrument"]) == "share" else "future"
                 hint = f"historical-broker instrument sync --ticker {row['secid']} --type {kind}"
             unmapped.append({**row, "hint": hint})
+        matcher = self._matcher()
+        mismatches = []
+        for row in self.repository.uid_mismatches(self.settings.classifier_version):
+            cs_type = self._types.get(row["instrument"])
+            # Середина торговой даты МСК: сверка по дате первого расходящегося бара.
+            moment = datetime.fromisoformat(row["first_day"]) + timedelta(hours=9)
+            by_secid = matcher.by_secid(cs_type, row["secid"], moment)
+            card = matcher.card(row["cluster_source_uid"] or "")
+            mismatches.append({
+                **row,
+                "cluster_source_uid_ticker": None if card is None else card.ticker,
+                "card_uid_by_secid": by_secid.uid,
+                "card_by_secid_reason": by_secid.reason,
+            })
         return {
             "enabled": True,
             "url": self.settings.url,
@@ -423,6 +437,7 @@ class ClusterImportService:
             "last_error": self._last_error,
             "pairs": self.pairs(),
             "unmapped": unmapped,
+            "uid_mismatches": mismatches,
         }
 
 

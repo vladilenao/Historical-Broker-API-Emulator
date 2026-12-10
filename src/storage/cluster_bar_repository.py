@@ -405,7 +405,10 @@ class ClusterBarRepository:
                 raise ClusterContractError(f"Бар {bar['open_time']} повторяется в ответе")
             seen.add(open_time)
             secid = bar["secid"] if isinstance(bar["secid"], str) else None
-            match = matcher.match(cs_type, secid, moment, bar.get("uid"))
+            uid = bar.get("uid")
+            if uid is not None and (not isinstance(uid, str) or not uid):
+                raise ClusterContractError(f"uid бара должен быть строкой или null: {uid!r}")
+            match = matcher.match(cs_type, secid, moment, uid)
             text = canonical(bar)
             parsed.append(_Parsed(open_time, secid, match.uid, match.reason, str(bar["revision"]),
                                   str(bar["quality"]), str(bar["label"]), text, _sha(text)))
@@ -610,6 +613,22 @@ class ClusterBarRepository:
                WHERE v.classifier_version=? AND v.instrument_uid IS NULL AND v.deleted=0
                  AND {_LATEST}
                GROUP BY v.cs_instrument, v.secid, v.unmapped_reason
+               ORDER BY v.cs_instrument, first_day""",
+            (classifier_version, _UNBOUNDED),
+        )
+        return [dict(row) for row in rows]
+
+    def uid_mismatches(self, classifier_version: str) -> list[dict[str, Any]]:
+        """Бары, у которых ``uid`` ClusterSource расходится с карточкой по ``secid`` и дате."""
+        rows = self._read(
+            f"""SELECT v.cs_instrument AS instrument, v.secid,
+                      json_extract(v.bar_json, '$.uid') AS cluster_source_uid,
+                      MIN(date(v.open_time, '+3 hours')) AS first_day,
+                      MAX(date(v.open_time, '+3 hours')) AS last_day, COUNT(*) AS bars
+               FROM cluster_bar_versions AS v
+               WHERE v.classifier_version=? AND v.instrument_uid IS NULL AND v.deleted=0
+                 AND v.unmapped_reason='uid_mismatch' AND {_LATEST}
+               GROUP BY v.cs_instrument, v.secid, cluster_source_uid
                ORDER BY v.cs_instrument, first_day""",
             (classifier_version, _UNBOUNDED),
         )

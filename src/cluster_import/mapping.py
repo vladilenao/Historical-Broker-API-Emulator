@@ -5,6 +5,13 @@ ClusterSource ключует бар по ``instrument`` и ``secid`` (тикер
 Тикеры фьючерсов повторяются раз в 10 лет (``SiH6`` — март 2016 и март 2026),
 поэтому контракт выбирается по тикеру **и** торговой дате бара. Неоднозначный
 случай не решается догадкой: бар остаётся без UID с причиной.
+
+С контракта ClusterSource 1.1.0 (SPEC-0018 G-8) бар может нести ``uid``. Тогда
+главный ключ — карточка с этим UID, а ``secid`` + дата — сверка. ClusterSource
+хранит соответствие ``secid → uid`` без даты, поэтому для тикера, повторившегося
+через 10 лет, его ``uid`` может указывать на другой контракт. Расхождение не
+угадывается: бар остаётся без UID с причиной ``uid_mismatch``. Бар без ``uid``
+(ответ 1.0.0 или ``null``) сопоставляется по ``secid`` и дате, как раньше.
 """
 
 from __future__ import annotations
@@ -51,18 +58,36 @@ class InstrumentMatcher:
 
     def __init__(self, instruments: Iterable[Instrument]) -> None:
         self._by_ticker: dict[str, list[Instrument]] = {}
+        self._by_uid: dict[str, Instrument] = {}
         for instrument in instruments:
             self._by_ticker.setdefault(instrument.ticker, []).append(instrument)
+            self._by_uid[instrument.instrument_id] = instrument
 
     def match(self, cs_type: str | None, secid: str | None, open_time: datetime,
               uid: str | None = None) -> Match:
-        """UID карточки для бара; ``uid`` — если ClusterSource однажды начнёт его отдавать."""
+        """UID карточки для бара: по ``uid`` ClusterSource, иначе по ``secid`` и дате."""
+        found = self.by_secid(cs_type, secid, open_time)
+        if uid is None:
+            return found
+        if found.uid is not None and found.uid != uid:
+            return Match(None, UID_MISMATCH)
+        card = self._by_uid.get(uid)
+        if card is None:
+            return Match(None, NO_CARD)
+        if secid and card.ticker != secid:
+            return Match(None, UID_MISMATCH)
+        if card.instrument_type == "future" and not _trades_on(card, trading_date(open_time)):
+            return Match(None, UID_MISMATCH)
+        return Match(uid, None)
+
+    def by_secid(self, cs_type: str | None, secid: str | None, open_time: datetime) -> Match:
+        """Сопоставление только по ``secid`` и торговой дате (без ``uid`` ClusterSource)."""
         if not secid:
             return Match(None, NO_SECID)
-        found = self._resolve(cs_type, secid, trading_date(open_time))
-        if uid is not None and found.uid is not None and found.uid != uid:
-            return Match(None, UID_MISMATCH)
-        return found
+        return self._resolve(cs_type, secid, trading_date(open_time))
+
+    def card(self, uid: str) -> Instrument | None:
+        return self._by_uid.get(uid)
 
     def _resolve(self, cs_type: str | None, secid: str, day: date) -> Match:
         cards = self._by_ticker.get(secid, [])
