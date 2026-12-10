@@ -720,7 +720,7 @@ paths:
         Постраничность — как у `/api/v1/candles`: `next_cursor` передаётся как
         `cursor`, `null` — последняя страница.
       operationId: getClusterBars
-      x-status: planned
+      x-status: implemented
       parameters:
         - name: instrument_id
           in: query
@@ -829,7 +829,7 @@ paths:
         границы и число баров, до какого момента все бары `final`, счётчики качества.
         Параметры — как у `/api/v1/cluster-bars`.
       operationId: getClusterBarsCoverage
-      x-status: planned
+      x-status: implemented
       parameters:
         - {name: instrument_id, in: query, required: true, schema: {type: string, minLength: 1}}
         - {name: interval, in: query, required: true, schema: {$ref: "#/components/schemas/ClusterBarInterval"}}
@@ -879,7 +879,7 @@ paths:
         ошибки и `secid` без сопоставленного UID. К ClusterSource не обращается;
         ключ ClusterSource не показывается.
       operationId: getClusterImportStatus
-      x-status: planned
+      x-status: implemented
       responses:
         "200":
           description: Состояние импорта.
@@ -1749,8 +1749,7 @@ paths:
         Если My Robot не публикует ленту расписаний (404), свечной импорт не
         блокируется: `schedules.state` равен `unsupported`.
 
-        **Планируется (кластерные бары, `x-status` поля — planned):** если включён
-        импорт кластерных баров, после обеих лент догоняется хвост каждой пары в
+        **Кластерные бары:** если включён импорт кластерных баров, после обеих лент догоняется хвост каждой пары в
         состоянии `ready` (новые бары и замена `preliminary` на `final`), и только затем
         читается `snapshot_generation` — номер закрепляет и бары. Пара в первичной
         загрузке синхронизацию не задерживает (`state: backfilling`). Недоступный
@@ -3033,7 +3032,6 @@ components:
 
     ClusterBarsSync:
       type: object
-      x-status: planned
       description: "Кластерные бары в синхронизации перед прогоном. При выключенном импорте — только `enabled: false`."
       required: [enabled]
       properties:
@@ -3066,7 +3064,6 @@ components:
 
     ClusterImportStatus:
       type: object
-      x-status: planned
       required: [enabled]
       properties:
         enabled: {type: boolean}
@@ -3150,7 +3147,6 @@ components:
 
     ClusterBarsResponse:
       type: object
-      x-status: planned
       required: [instrument_id, interval, classifier_version, classifier, from, to, snapshot_generation, count, next_cursor, bars]
       properties:
         instrument_id: {type: string}
@@ -3172,7 +3168,6 @@ components:
 
     ClusterBarsCoverage:
       type: object
-      x-status: planned
       required: [instrument_id, interval, classifier_version, snapshot_generation, cs_instruments, imported,
                  first_bar, last_bar, count, final_through, preliminary, quality_not_ok, labels_none, trading_days]
       properties:

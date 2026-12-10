@@ -23,7 +23,13 @@ from datetime import UTC, date, datetime
 
 import uvicorn
 
-from src.config import APP_VERSION, HISTORICAL_BROKER_HOST, database_path
+from src.config import (
+    APP_VERSION,
+    HISTORICAL_BROKER_CLUSTER_IMPORT_CLASSIFIER_VERSION,
+    HISTORICAL_BROKER_CLUSTER_IMPORT_ENABLED,
+    HISTORICAL_BROKER_HOST,
+    database_path,
+)
 from src.errors import EmulatorError
 from src.history.readiness import (
     DEFAULT_LEAD_DAYS,
@@ -172,7 +178,14 @@ def cmd_verify(args) -> int:
     conn = open_database(database_path(args.db))
     try:
         prepare_catalog(conn)
-        report = check_readiness(conn, args.family or None, lead_days=args.lead_days)
+        report = check_readiness(
+            conn, args.family or None, lead_days=args.lead_days,
+            cluster_classifier_version=(
+                HISTORICAL_BROKER_CLUSTER_IMPORT_CLASSIFIER_VERSION
+                if HISTORICAL_BROKER_CLUSTER_IMPORT_ENABLED
+                else None
+            ),
+        )
     finally:
         conn.close()
     if args.json:

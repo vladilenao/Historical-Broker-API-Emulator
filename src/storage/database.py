@@ -9,7 +9,7 @@ from sqlite3 import Connection
 
 from src.models import derive_base_code
 
-SCHEMA_VERSION = 8
+SCHEMA_VERSION = 9
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS instruments (
@@ -353,6 +353,72 @@ BEFORE UPDATE ON reconstructed_schedule_bindings
 BEGIN
     SELECT RAISE(ABORT, 'reconstructed schedule bindings are append-only');
 END;
+
+-- Кластерные бары ClusterSource (docs/cluster-bars-import-design.md). Версии
+-- только добавляются: новая версия бара — новая строка с поколением общего
+-- счётчика, поэтому снимок видит бары такими, какими они были при его выдаче.
+CREATE TABLE IF NOT EXISTS cluster_bar_versions (
+    cs_instrument       TEXT NOT NULL,
+    timeframe           TEXT NOT NULL,
+    classifier_version  TEXT NOT NULL,
+    open_time           TEXT NOT NULL,
+    generation          INTEGER NOT NULL,
+    secid               TEXT,
+    instrument_uid      TEXT,
+    unmapped_reason     TEXT,
+    revision            TEXT NOT NULL,
+    quality             TEXT NOT NULL,
+    label               TEXT NOT NULL,
+    deleted             INTEGER NOT NULL DEFAULT 0 CHECK (deleted IN (0, 1)),
+    bar_json            TEXT NOT NULL,
+    bar_sha256          TEXT NOT NULL,
+    fetched_at          TEXT NOT NULL,
+    PRIMARY KEY (cs_instrument, timeframe, classifier_version, open_time, generation)
+) WITHOUT ROWID;
+
+CREATE INDEX IF NOT EXISTS idx_cluster_bar_versions_uid
+    ON cluster_bar_versions(instrument_uid, timeframe, classifier_version, open_time, generation);
+
+CREATE TABLE IF NOT EXISTS cluster_bar_windows (
+    cs_instrument       TEXT NOT NULL,
+    timeframe           TEXT NOT NULL,
+    classifier_version  TEXT NOT NULL,
+    window_from         TEXT NOT NULL,
+    window_to           TEXT NOT NULL,
+    generation          INTEGER NOT NULL,
+    bars                INTEGER NOT NULL,
+    fetched_at          TEXT NOT NULL,
+    PRIMARY KEY (cs_instrument, timeframe, classifier_version, generation, window_from)
+) WITHOUT ROWID;
+
+CREATE TABLE IF NOT EXISTS cluster_bar_classifiers (
+    classifier_version  TEXT NOT NULL,
+    cs_instrument       TEXT NOT NULL,
+    params_json         TEXT NOT NULL,
+    params_sha256       TEXT NOT NULL,
+    first_generation    INTEGER NOT NULL,
+    first_seen_at       TEXT NOT NULL,
+    PRIMARY KEY (classifier_version, cs_instrument)
+) WITHOUT ROWID;
+
+CREATE TABLE IF NOT EXISTS cluster_import_state (
+    cs_instrument       TEXT NOT NULL,
+    timeframe           TEXT NOT NULL,
+    classifier_version  TEXT NOT NULL,
+    start_from          TEXT NOT NULL,
+    fetched_through     TEXT NOT NULL,
+    state               TEXT NOT NULL DEFAULT 'backfilling',
+    final_changed       INTEGER NOT NULL DEFAULT 0,
+    last_success_at     TEXT,
+    last_error          TEXT,
+    PRIMARY KEY (cs_instrument, timeframe, classifier_version)
+) WITHOUT ROWID;
+
+CREATE TRIGGER IF NOT EXISTS cluster_bar_versions_immutable
+BEFORE UPDATE ON cluster_bar_versions
+BEGIN
+    SELECT RAISE(ABORT, 'cluster bar versions are append-only');
+END;
 """
 
 # Счётчик не может отставать от уже выданных номеров: после миграции и
@@ -364,7 +430,9 @@ INSERT INTO snapshot_generation(id, value) VALUES (1, MAX(
     COALESCE((SELECT MAX(generation) FROM imported_schedule_days), 0),
     COALESCE((SELECT MAX(generation) FROM imported_schedule_bindings), 0),
     COALESCE((SELECT MAX(generation) FROM reconstructed_schedule_days), 0),
-    COALESCE((SELECT MAX(generation) FROM reconstructed_schedule_bindings), 0)
+    COALESCE((SELECT MAX(generation) FROM reconstructed_schedule_bindings), 0),
+    COALESCE((SELECT MAX(generation) FROM cluster_bar_versions), 0),
+    COALESCE((SELECT MAX(generation) FROM cluster_bar_windows), 0)
 ))
 ON CONFLICT(id) DO UPDATE SET value = MAX(value, excluded.value)
 """
@@ -543,7 +611,7 @@ def reset_database(path: str | Path, *, allow_import_loss: bool = False) -> bool
                 for row in check.execute(
                     "SELECT name FROM sqlite_master WHERE type='table' "
                     "AND name IN ('import_changes', 'imported_schedule_days', "
-                    "'reconstructed_schedule_days')"
+                    "'reconstructed_schedule_days', 'cluster_bar_versions')"
                 )
             }
             if any(
@@ -551,10 +619,11 @@ def reset_database(path: str | Path, *, allow_import_loss: bool = False) -> bool
             ):
                 raise DatabaseError(
                     "Сброс удалит версии свечей и расписаний, полученные из My Robot, "
-                    "восстановленные расписания и их происхождение. Прошедшие расписания "
-                    "у брокера не восстановить, а снимки с восстановленными днями перестанут "
-                    "воспроизводиться. Создайте резервную копию; для сознательного удаления "
-                    "используйте --reset-db --allow-import-loss."
+                    "восстановленные расписания, кластерные бары ClusterSource и их "
+                    "происхождение. Прошедшие расписания у брокера не восстановить, "
+                    "ClusterSource пересчитает бары только текущей версией классификатора, "
+                    "а снимки перестанут воспроизводиться. Создайте резервную копию; "
+                    "для сознательного удаления используйте --reset-db --allow-import-loss."
                 )
     removed = False
     for target in (
@@ -669,8 +738,9 @@ def initialize(conn: Connection, db_path: str | Path | None = None) -> None:
             conn.execute("DROP TRIGGER IF EXISTS candles_history_insert")
             conn.execute("DROP TRIGGER IF EXISTS candles_history_update")
             conn.commit()
-        # Схема 8 только добавляет таблицы восстановленных расписаний: прежние
-        # данные не меняются, поэтому резервная копия многогигабайтной базы не нужна.
+        # Схемы 8 и 9 только добавляют таблицы (восстановленные расписания,
+        # кластерные бары): прежние данные не меняются, поэтому резервная копия
+        # многогигабайтной базы не нужна.
         conn.executescript(SCHEMA)
         if conn.execute("SELECT COUNT(*) FROM canonical_candle_history").fetchone()[0] == 0:
             conn.execute(

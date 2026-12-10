@@ -24,6 +24,11 @@
   до момента пригодности не проверяется: прогон там всё равно некорректен.
   Сегодняшняя дата МСК не проверяется: день ещё идёт, и генератор его не
   построит, пока не закончатся бары.
+* кластерные бары (если задана версия классификатора) — на том же участке
+  контракта: даты вне окон импорта и даты с минутными свечами контракта, но без
+  его баров (обычно расхождение ролла ClusterSource и робота), а также бары
+  семейства без UID. Только предупреждения: стратегиям без кластерных баров
+  они не мешают (docs/cluster-bars-import-design.md).
 
 Ошибка (``error``) означает, что робот откажет прогону, предупреждение
 (``warning``) — что прогон пойдёт с ограничениями. Свечи здесь не проверяются.
@@ -42,6 +47,7 @@ from src.models import derive_base_code
 from src.schedules.autobind import load_installed_rules
 from src.schedules.rules import ScheduleRules
 from src.storage.candle_repository import CandleRepository
+from src.storage.cluster_bar_repository import ClusterBarRepository
 from src.storage.futures_financials import FAMILY_FINANCIALS
 from src.storage.instrument_repository import InstrumentRepository
 from src.storage.schedule_repository import ScheduleRepository
@@ -161,6 +167,7 @@ def check_readiness(
     lead_days: int = DEFAULT_LEAD_DAYS,
     now: datetime | None = None,
     rules: Sequence[ScheduleRules] | None = None,
+    cluster_classifier_version: str | None = None,
 ) -> ReadinessReport:
     """Проверяет семейства фьючерсов в базе; ``None`` — все семейства робота.
 
@@ -168,6 +175,7 @@ def check_readiness(
     ``now`` — наивный UTC: участок ещё торгующихся контрактов проверяется по
     вчерашнюю дату МСК включительно.
     ``rules`` — правила сессий для подсказок; по умолчанию установленные.
+    ``cluster_classifier_version`` — проверить и кластерные бары этой версии.
     """
     if lead_days < 0:
         raise ValueError("lead_days должен быть >= 0")
@@ -180,6 +188,8 @@ def check_readiness(
         rules={item.exchange: item for item in (
             load_installed_rules() if rules is None else rules
         )},
+        cluster_version=cluster_classifier_version,
+        cluster_bars=_cluster_repository(conn) if cluster_classifier_version else None,
     )
     wanted = None if families is None else {value.strip().upper() for value in families}
     by_family: dict[str, list] = {}
@@ -241,6 +251,8 @@ class _Context:
     lead_days: int
     now: datetime
     rules: dict[str, ScheduleRules]
+    cluster_version: str | None = None
+    cluster_bars: ClusterBarRepository | None = None
 
 
 @dataclass(frozen=True)
@@ -263,6 +275,7 @@ def _check_family(code: str, instruments, context: _Context) -> FamilyReadiness:
     segments = chain_segments(cards)
     usable_from, usable_note = usable_history(context.conn, cards, segments, context.lead_days)
     issues.extend(_schedule_issues(cards, segments, usable_from, context))
+    issues.extend(_cluster_issues(cards, segments, usable_from, context))
     starts = [card.first_trade for card in cards if card.first_trade is not None]
     ends = [card.expiration for card in cards if card.expiration is not None]
     return FamilyReadiness(
@@ -460,6 +473,90 @@ def _schedule_issues(cards, segments, usable_from, context: _Context) -> list[Is
         issues.extend(Issue(WARNING, "SCHEDULE_DAYS_MISSING", message, name, hint)
                       for name in affected)
     return issues
+
+
+def _cluster_repository(conn: Connection) -> ClusterBarRepository | None:
+    row = conn.execute("PRAGMA database_list").fetchone()
+    return ClusterBarRepository(row[2]) if row is not None and row[2] else None
+
+
+def _cluster_issues(cards, segments, usable_from, context: _Context) -> list[Issue]:
+    """Кластерные бары на участках цепочки; семейство без баров не проверяется."""
+    repository, version = context.cluster_bars, context.cluster_version
+    if repository is None or version is None or usable_from is None:
+        return []
+    generation = context.generation
+    names: set[str] = set()
+    for card in cards:
+        names.update(repository.cs_instruments(card.uid, None, version, generation))
+    if not names:
+        return []
+    issues: list[Issue] = []
+    unmapped = [row for row in repository.unmapped(version)
+                if row["instrument"] in names and row["reason"] in {"no_card", "ambiguous"}]
+    for row in unmapped:
+        reason = "нет карточки" if row["reason"] == "no_card" else "карточек несколько"
+        issues.append(Issue(
+            WARNING, "CLUSTER_BARS_UNMAPPED",
+            f"кластерные бары {row['secid']} ({row['first_day']} — {row['last_day']}, "
+            f"{row['bars']} шт.) не сопоставлены UID: {reason}",
+            None,
+            f"historical-broker instrument sync --ticker {row['secid']} --type future",
+        ))
+    yesterday = _exchange_date(context.now) - timedelta(days=1)
+    for timeframe in repository.timeframes(version):
+        spans = repository.windows(names, timeframe, version, generation)
+        for card, lower, upper in segments:
+            if upper <= usable_from:
+                continue
+            first = _exchange_date(max(lower, usable_from))
+            last = min(_exchange_date(upper), yesterday)
+            if first > last:
+                continue
+            days = [first + timedelta(days=offset) for offset in range((last - first).days + 1)]
+            outside = [day for day in days if not _day_imported(day, spans)]
+            if outside:
+                issues.append(Issue(
+                    WARNING, "CLUSTER_BARS_NOT_IMPORTED",
+                    f"кластерные бары {timeframe} {version} не импортированы на "
+                    f"{_ranges(outside)}",
+                    card.name,
+                    "импорт идёт в фоне; ход — GET /api/v1/cluster-import/status",
+                ))
+            inside = [day for day in days if day not in outside]
+            if not inside:
+                continue
+            with_bars = repository.bar_days(card.uid, timeframe, version, generation)
+            traded = _candle_days(context.conn, card.uid, inside[0], inside[-1])
+            missing = [day for day in inside
+                       if day.isoformat() in traded and day.isoformat() not in with_bars]
+            if missing:
+                issues.append(Issue(
+                    WARNING, "CLUSTER_BARS_DAYS_MISSING",
+                    f"кластерные бары {timeframe}: у контракта есть минутные свечи, но нет "
+                    f"баров на {_ranges(missing)}",
+                    card.name,
+                    "обычно расхождение ролла: ClusterSource в эти дни считает бары другого "
+                    "контракта (требование Т-1 к ClusterSource)",
+                ))
+    return issues
+
+
+def _day_imported(day: date, spans: list[tuple[datetime, datetime]]) -> bool:
+    start = datetime.combine(day, time()) - EXCHANGE_UTC_OFFSET
+    end = start + timedelta(days=1)
+    return any(lower <= start and end <= upper for lower, upper in spans)
+
+
+def _candle_days(conn: Connection, uid: str, first: date, last: date) -> set[str]:
+    start = datetime.combine(first, time()) - EXCHANGE_UTC_OFFSET
+    end = datetime.combine(last, time()) - EXCHANGE_UTC_OFFSET + timedelta(days=1)
+    rows = conn.execute(
+        "SELECT DISTINCT date(ts, '+3 hours') AS day FROM candles WHERE instrument_id=? "
+        "AND interval='1m' AND ts>=? AND ts<?",
+        (uid, start.strftime(_TS_FORMAT), end.strftime(_TS_FORMAT)),
+    ).fetchall()
+    return {row[0] for row in rows}
 
 
 def _binding_hint(card: ChainCard, context: _Context) -> str:

@@ -58,7 +58,9 @@ cp .env .env
 
 `.env.example` документирует поддерживаемые настройки: `TINKOFF_TOKEN`,
 `HISTORICAL_BROKER_HOST`, `HISTORICAL_BROKER_PORT`, `HISTORICAL_BROKER_DB_PATH`,
-`HISTORICAL_BROKER_LOG_LEVEL`.
+`HISTORICAL_BROKER_LOG_LEVEL`, а также импорт My Robot
+(`HISTORICAL_BROKER_IMPORT_*`) и кластерных баров ClusterSource
+(`HISTORICAL_BROKER_CLUSTER_IMPORT_*`).
 
 ### Импорт текущих данных My Robot
 
@@ -131,6 +133,65 @@ historical-broker reconstruct-schedules --exchange forts_futures_weekend --from 
 Подробный порядок и правила расхождений описаны в
 [проекте интеграции](docs/market-data-export-integration.md).
 
+#### Кластерные бары ClusterSource
+
+Кластерная стратегия робота принимает решения по меткам каждого закрытого
+бара (`DU1…SD3`, `NONE`), которые ставит ClusterSource (SPEC-0017). Эмулятор
+импортирует эти бары и отдаёт их прогону истории по тому же снимку, что свечи
+и расписания. ClusterSource слушает только `127.0.0.1`, поэтому эмулятор
+работает на той же машине:
+
+```text
+HISTORICAL_BROKER_CLUSTER_IMPORT_ENABLED=true
+HISTORICAL_BROKER_CLUSTER_IMPORT_URL=http://127.0.0.1:8103
+HISTORICAL_BROKER_CLUSTER_IMPORT_TOKEN=<значение CLUSTER_SOURCE_API_TOKEN в ClusterSource>
+HISTORICAL_BROKER_CLUSTER_IMPORT_INSTRUMENTS=SBER,Si_CONTINUOUS
+HISTORICAL_BROKER_CLUSTER_IMPORT_TIMEFRAMES=5m,15m,1h
+HISTORICAL_BROKER_CLUSTER_IMPORT_FROM=2024-01-01
+HISTORICAL_BROKER_CLUSTER_IMPORT_CLASSIFIER_VERSION=bars-v1
+HISTORICAL_BROKER_CLUSTER_IMPORT_POLL_SECONDS=300
+HISTORICAL_BROKER_CLUSTER_IMPORT_PAUSE_SECONDS=2
+HISTORICAL_BROKER_CLUSTER_IMPORT_TIMEOUT_SECONDS=60
+HISTORICAL_BROKER_CLUSTER_IMPORT_REFRESH_DAYS=7
+```
+
+`INSTRUMENTS` — ключи хранения ClusterSource из его `config.yaml`,
+`TIMEFRAMES` — из `1m, 5m, 15m, 1h` (каждый должен быть в `bars.timeframes`
+ClusterSource). ClusterSource не хранит бары и пересчитывает каждое окно из
+сделок, поэтому история загружается в фоне окнами по лимиту таймфрейма
+(5m — неделя, 15m и 1h — 31 день, 1m — 2 дня), по одному запросу с паузой.
+После перезапуска загрузка продолжается со следующего окна. Два инструмента ×
+`5m, 15m, 1h` за два года грузятся около получаса. Затем раз в
+`POLL_SECONDS` догружаются новые бары и бары, ставшие `final` после ночной
+сверки ClusterSource.
+
+Каждая версия бара хранится с поколением общего счётчика `snapshot_generation`,
+поэтому `POST /api/v1/market-import/sync` закрепляет и бары. Перед выдачей
+номера синхронизация догоняет хвост, а объект `cluster_bars` в её ответе
+показывает, догнаны ли все пары. Пара в первичной загрузке и недоступный
+ClusterSource синхронизацию не останавливают. Бары разных версий классификатора
+хранятся и читаются отдельно. Если ClusterSource ответил другой версией, чем
+`CLASSIFIER_VERSION`, пара блокируется до правки настройки.
+
+Бар сопоставляется с UID карточки эмулятора по `secid` и торговой дате, у
+фьючерса — с UID контракта. Бары без карточки сохраняются, но по UID не видны,
+пока карточка не появится (`instrument sync`).
+
+```bash
+curl "http://127.0.0.1:8100/api/v1/cluster-bars" -G \
+  --data-urlencode "instrument_id=<uid>" --data-urlencode "interval=5m" \
+  --data-urlencode "classifier_version=bars-v1" \
+  --data-urlencode "from=2025-01-01T00:00:00" --data-urlencode "to=2025-12-31T23:59:59" \
+  --data-urlencode "snapshot_generation=<номер из sync>"
+```
+
+`GET /api/v1/cluster-bars/coverage` с теми же параметрами показывает окна
+импорта, видимые в снимке, и `final_through`. `GET /api/v1/cluster-import/status`
+показывает прогресс пар, ошибки и `secid` без карточки с подсказкой команды.
+`historical-broker verify` при включённом импорте предупреждает о днях цепочки
+без кластерных баров. Подробности — в
+[проекте](docs/cluster-bars-import-design.md).
+
 ## Инициализация базы данных
 
 Инициализация выполняется автоматически при первом использовании. Чтобы создать
@@ -146,7 +207,8 @@ historical-broker reconstruct-schedules --exchange forts_futures_weekend --from 
 База схемы 2 обновляется до схемы 4 на месте. Перед этапами миграции создаются
 копии `<имя базы>.pre-v3.bak` и, при переходе 3 → 4, `<имя базы>.pre-v4.bak`.
 Переход 6 → 7 (общий счётчик поколений и таблицы расписаний) создаёт
-`<имя базы>.pre-v7.bak`.
+`<имя базы>.pre-v7.bak`. Схемы 8 и 9 только добавляют таблицы
+(восстановленные расписания, кластерные бары) и копию не создают.
 Более старые несовместимые схемы требуют отдельного восстановления или явного
 сброса:
 
@@ -311,6 +373,9 @@ curl "http://127.0.0.1:8100/api/v1/instruments/share/SBER/candles?interval=1h" \
 | `GET /api/v1/instruments/{instrument_type}/{ticker}/coverage` | Доступность сохранённой истории |
 | `POST /api/v1/instruments/candles/batch` | Свечи нескольких инструментов в одном снимке |
 | `/api/v1/history/downloads*` | Предпросмотр, фоновая загрузка, журнал и отчёты |
+| `GET /api/v1/cluster-bars` | Кластерные бары ClusterSource по UID и снимку |
+| `GET /api/v1/cluster-bars/coverage` | Покрытие кластерными барами на снимке |
+| `GET /api/v1/cluster-import/status` | Состояние импорта кластерных баров |
 
 Без `api_version=2` каталог возвращает Tinkoff-совместимый UID-массив для
 текущего My_roBot; UID-маршруты сохраняют этот контракт без изменений.

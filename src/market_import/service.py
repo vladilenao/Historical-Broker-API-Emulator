@@ -5,7 +5,7 @@ from __future__ import annotations
 import logging
 import threading
 from dataclasses import dataclass
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from src.market_import.client import ExportRequestError, MarketExportClient
 from src.storage.import_repository import (
@@ -15,6 +15,9 @@ from src.storage.import_repository import (
     ProducerChanged,
 )
 from src.tinkoff.downloader import TinkoffHistoricalDownloader
+
+if TYPE_CHECKING:
+    from src.cluster_import.service import ClusterImportService
 
 log = logging.getLogger("hbroker.market_import")
 
@@ -36,8 +39,10 @@ class MarketImportService:
         settings: ImportSettings,
         downloader: TinkoffHistoricalDownloader | None = None,
         client: MarketExportClient | None = None,
+        cluster_import: ClusterImportService | None = None,
     ) -> None:
         self.repository = repository
+        self.cluster_import = cluster_import
         self.settings = settings
         self.downloader = downloader
         self.client = client or MarketExportClient(
@@ -100,12 +105,18 @@ class MarketImportService:
     def sync_once(self) -> dict[str, Any]:
         """Догоняет свечную ленту до границы GET /source, затем ленту расписаний.
 
-        snapshot_generation считается после обеих лент: снимок, выданный роботу,
-        закрепляет и свечи, и расписания.
+        snapshot_generation считается после обеих лент и хвоста кластерных баров:
+        снимок, выданный роботу, закрепляет свечи, расписания и бары. Сбой
+        ClusterSource синхронизацию не валит — он виден в ``cluster_bars``.
         """
         with self._lock:
             producer_id, target, after_id = self._sync_candles()
             schedules = self._sync_schedules(producer_id)
+            cluster_bars = (
+                self.cluster_import.sync()
+                if self.cluster_import is not None
+                else {"enabled": False}
+            )
             snapshot_generation = self.repository.current_generation()
             source_state = self.repository.source_state()
             result = {
@@ -116,6 +127,7 @@ class MarketImportService:
                 "snapshot_generation": snapshot_generation,
                 "source": source_state,
                 "schedules": schedules,
+                "cluster_bars": cluster_bars,
             }
             self._last_error = None
             self._last_sync = {

@@ -10,7 +10,24 @@ from pathlib import Path
 from src.api.app import create_app
 from src.api.deps import ApiDeps
 from src.api.read_snapshots import ReadSnapshotStore
+from src.cluster_import.service import (
+    ClusterImportService,
+    ClusterImportSettings,
+    parse_list,
+    parse_start,
+)
 from src.config import (
+    HISTORICAL_BROKER_CLUSTER_IMPORT_CLASSIFIER_VERSION,
+    HISTORICAL_BROKER_CLUSTER_IMPORT_ENABLED,
+    HISTORICAL_BROKER_CLUSTER_IMPORT_FROM,
+    HISTORICAL_BROKER_CLUSTER_IMPORT_INSTRUMENTS,
+    HISTORICAL_BROKER_CLUSTER_IMPORT_PAUSE_SECONDS,
+    HISTORICAL_BROKER_CLUSTER_IMPORT_POLL_SECONDS,
+    HISTORICAL_BROKER_CLUSTER_IMPORT_REFRESH_DAYS,
+    HISTORICAL_BROKER_CLUSTER_IMPORT_TIMEFRAMES,
+    HISTORICAL_BROKER_CLUSTER_IMPORT_TIMEOUT_SECONDS,
+    HISTORICAL_BROKER_CLUSTER_IMPORT_TOKEN,
+    HISTORICAL_BROKER_CLUSTER_IMPORT_URL,
     HISTORICAL_BROKER_IMPORT_CONSUMER_ID,
     HISTORICAL_BROKER_IMPORT_ENABLED,
     HISTORICAL_BROKER_IMPORT_POLL_SECONDS,
@@ -25,6 +42,7 @@ from src.history.jobs import DownloadJobStore
 from src.market_import.service import ImportSettings, MarketImportService
 from src.schedules.autobind import ScheduleAutoBinder, load_installed_rules
 from src.storage.candle_repository import CandleRepository
+from src.storage.cluster_bar_repository import ClusterBarRepository
 from src.storage.database import connect, initialize, reset_database
 from src.storage.futures_financials import apply_family_financials
 from src.storage.import_repository import ImportRepository
@@ -45,6 +63,7 @@ class Runtime:
     jobs: DownloadJobStore | None
     downloads: DownloadService
     market_import: MarketImportService | None
+    cluster_import: ClusterImportService | None
     card_connection: object | None
     app: object
 
@@ -77,6 +96,7 @@ def build_runtime(
     allow_import_loss: bool = False,
     max_download_workers: int = 4,
     import_settings: ImportSettings | None = None,
+    cluster_settings: ClusterImportSettings | None = None,
 ) -> Runtime:
     """Открывает SQLite-базу, инициализирует схему и собирает репозитории.
 
@@ -131,8 +151,19 @@ def build_runtime(
         if card_conn is not None
         else None
     )
+    if cluster_settings is None and HISTORICAL_BROKER_CLUSTER_IMPORT_ENABLED:
+        cluster_settings = cluster_settings_from_env()
+    cluster_bars = ClusterBarRepository(path)
+    cluster_import = (
+        ClusterImportService(cluster_bars, cluster_settings)
+        if cluster_settings is not None
+        else None
+    )
     market_import = (
-        MarketImportService(ImportRepository(path), import_settings, card_downloader)
+        MarketImportService(
+            ImportRepository(path), import_settings, card_downloader,
+            cluster_import=cluster_import,
+        )
         if import_settings is not None
         else None
     )
@@ -148,6 +179,8 @@ def build_runtime(
             read_snapshots=ReadSnapshotStore(instruments, candles),
             downloads=downloads,
             schedules=ScheduleRepository(conn),
+            cluster_bars=cluster_bars,
+            cluster_import=cluster_import,
         )
     )
     return Runtime(
@@ -159,6 +192,36 @@ def build_runtime(
         jobs=jobs,
         downloads=downloads,
         market_import=market_import,
+        cluster_import=cluster_import,
         card_connection=card_conn,
         app=app,
+    )
+
+
+def cluster_settings_from_env() -> ClusterImportSettings:
+    """Настройки импорта кластерных баров из ``HISTORICAL_BROKER_CLUSTER_IMPORT_*``."""
+    missing = [
+        name for name, value in (
+            ("HISTORICAL_BROKER_CLUSTER_IMPORT_TOKEN", HISTORICAL_BROKER_CLUSTER_IMPORT_TOKEN),
+            ("HISTORICAL_BROKER_CLUSTER_IMPORT_INSTRUMENTS",
+             HISTORICAL_BROKER_CLUSTER_IMPORT_INSTRUMENTS),
+            ("HISTORICAL_BROKER_CLUSTER_IMPORT_FROM", HISTORICAL_BROKER_CLUSTER_IMPORT_FROM),
+            ("HISTORICAL_BROKER_CLUSTER_IMPORT_CLASSIFIER_VERSION",
+             HISTORICAL_BROKER_CLUSTER_IMPORT_CLASSIFIER_VERSION),
+        )
+        if not value
+    ]
+    if missing:
+        raise ValueError(f"Для импорта кластерных баров задайте {', '.join(missing)}")
+    return ClusterImportSettings(
+        url=HISTORICAL_BROKER_CLUSTER_IMPORT_URL,
+        token=HISTORICAL_BROKER_CLUSTER_IMPORT_TOKEN or "",
+        instruments=parse_list(HISTORICAL_BROKER_CLUSTER_IMPORT_INSTRUMENTS),
+        timeframes=parse_list(HISTORICAL_BROKER_CLUSTER_IMPORT_TIMEFRAMES),
+        start=parse_start(HISTORICAL_BROKER_CLUSTER_IMPORT_FROM or ""),
+        classifier_version=HISTORICAL_BROKER_CLUSTER_IMPORT_CLASSIFIER_VERSION or "",
+        poll_seconds=HISTORICAL_BROKER_CLUSTER_IMPORT_POLL_SECONDS,
+        pause_seconds=HISTORICAL_BROKER_CLUSTER_IMPORT_PAUSE_SECONDS,
+        timeout_seconds=HISTORICAL_BROKER_CLUSTER_IMPORT_TIMEOUT_SECONDS,
+        refresh_days=HISTORICAL_BROKER_CLUSTER_IMPORT_REFRESH_DAYS,
     )

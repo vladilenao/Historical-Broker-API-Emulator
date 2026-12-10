@@ -476,7 +476,7 @@ def test_v7_database_gains_reconstruction_tables_without_backup(tmp_path):
 
     reopened = connect(path)
     initialize(reopened, path)
-    assert reopened.execute("PRAGMA user_version").fetchone()[0] == SCHEMA_VERSION == 8
+    assert reopened.execute("PRAGMA user_version").fetchone()[0] == SCHEMA_VERSION
     tables = {
         row[0] for row in reopened.execute("SELECT name FROM sqlite_master WHERE type='table'")
     }

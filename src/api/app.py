@@ -15,6 +15,7 @@ from src.api.errors import register_error_handlers
 from src.api.read_snapshots import ReadSnapshotStore
 from src.api.routes import (
     candles,
+    cluster_bars,
     coverage,
     data_quality,
     downloads,
@@ -25,6 +26,7 @@ from src.api.routes import (
     market_import,
     trading_schedules,
 )
+from src.storage.cluster_bar_repository import ClusterBarRepository
 from src.storage.schedule_repository import ScheduleRepository
 
 _APP_NAME = "Historical Broker API Emulator"
@@ -35,9 +37,13 @@ def create_app(deps: ApiDeps) -> FastAPI:
     async def lifespan(app: FastAPI):
         if deps.market_import is not None:
             deps.market_import.start()
+        if deps.cluster_import is not None:
+            deps.cluster_import.start()
         try:
             yield
         finally:
+            if deps.cluster_import is not None:
+                deps.cluster_import.close()
             if deps.market_import is not None:
                 deps.market_import.close()
 
@@ -51,6 +57,10 @@ def create_app(deps: ApiDeps) -> FastAPI:
         deps = replace(deps, read_snapshots=ReadSnapshotStore(deps.instruments, deps.candles))
     if deps.schedules is None:
         deps = replace(deps, schedules=ScheduleRepository(deps.candles.connection))
+    if deps.cluster_bars is None:
+        file = deps.candles.connection.execute("PRAGMA database_list").fetchone()["file"]
+        if file:
+            deps = replace(deps, cluster_bars=ClusterBarRepository(file))
     app.state.deps = deps
     register_error_handlers(app)
     app.include_router(health.router)
@@ -64,6 +74,7 @@ def create_app(deps: ApiDeps) -> FastAPI:
     app.include_router(inventory.router)
     app.include_router(market_import.router)
     app.include_router(trading_schedules.router)
+    app.include_router(cluster_bars.router)
     # docs/openapi.yaml is the reviewed public contract and backs /openapi.json and /docs.
     def documented_openapi() -> dict:
         if app.openapi_schema is None:
