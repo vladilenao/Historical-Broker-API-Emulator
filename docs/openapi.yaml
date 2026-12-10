@@ -707,8 +707,11 @@ paths:
         «новое — только в type+ticker API», что и `/api/v1/trading-schedules`: робот
         читает историю по UID контракта и закрепляет её `snapshot_generation`.
 
-        Бары импортированы из ClusterSource `GET /api/v1/bars` и сопоставлены с UID
-        карточки эмулятора по `secid` и торговой дате бара. Каждый элемент `bars` —
+        Бары импортированы из ClusterSource `GET /api/v1/bars` (у фьючерсов — из
+        хранилищ конкретных контрактов, SPEC-0019) и сопоставлены с UID карточки
+        эмулятора по `uid` бара, иначе по `secid` и торговой дате. Если у UID и момента
+        есть бар и непрерывного ряда (архив до перехода на контракты), и контракта,
+        отдаётся бар контракта (`instrument == secid`). Каждый элемент `bars` —
         `ClusterBar` ClusterSource без `_links`, поля и значения не меняются: робот
         разбирает его тем же кодом, что запись потока `cluster.bars`. Отдаётся
         последняя видимая в снимке версия каждого бара; бары разных
@@ -922,6 +925,8 @@ paths:
                         first_day: "2016-01-11"
                         last_day: "2016-03-16"
                         bars: 6120
+                    replaced_by_contracts:
+                      Si_CONTINUOUS: [SiZ6, SiH7]
                 disabled:
                   value: {enabled: false}
 
@@ -3113,6 +3118,15 @@ components:
               first_day: {type: string, format: date}
               last_day: {type: string, format: date}
               bars: {type: integer}
+        replaced_by_contracts:
+          type: object
+          additionalProperties:
+            type: array
+            items: {type: string}
+          description: |
+            Непрерывные фьючерсы из настроек, заменённые хранилищами контрактов своего
+            актива (ClusterSource 1.2.0, SPEC-0019): ключ — непрерывный ряд, значение —
+            импортируемые ключи контрактов. Непрерывный ряд тогда не запрашивается.
         unmapped:
           type: array
           description: secid, бары которых сохранены, но не сопоставлены UID и потому не видны при чтении.

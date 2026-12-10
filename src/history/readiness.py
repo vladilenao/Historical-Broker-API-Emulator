@@ -512,10 +512,15 @@ def _cluster_issues(cards, segments, usable_from, context: _Context) -> list[Iss
         ))
     yesterday = _exchange_date(context.now) - timedelta(days=1)
     for timeframe in repository.timeframes(version):
-        spans = repository.windows(names, timeframe, version, generation)
+        family_spans = repository.windows(names, timeframe, version, generation)
         for card, lower, upper in segments:
             if upper <= usable_from:
                 continue
+            # С хранилищами контрактов (SPEC-0019) у контракта свои окна импорта:
+            # покрытие считается по ключам, чьи бары сопоставлены его UID.
+            own = repository.cs_instruments(card.uid, timeframe, version, generation)
+            spans = repository.windows(own, timeframe, version, generation) if own \
+                else family_spans
             first = _exchange_date(max(lower, usable_from))
             last = min(_exchange_date(upper), yesterday)
             if first > last:

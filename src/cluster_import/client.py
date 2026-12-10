@@ -81,9 +81,15 @@ class ClusterSourceClient:
             raise ClusterSourceError("ClusterSource вернул не объект JSON")
         return result
 
-    def instruments(self) -> list[dict]:
-        """``GET /api/v1/instruments``: ключи хранения и их типы."""
-        body = self._get("/api/v1/instruments")
+    def instruments(self, kind: str = "all") -> list[dict]:
+        """``GET /api/v1/instruments?kind=``: ключи хранения, типы, ``data_from``.
+
+        ``kind=all`` (ClusterSource 1.2.0, SPEC-0019 G-7) — инструменты
+        ``config.yaml`` и хранилища контрактов фьючерсов (``underlying``,
+        ``window``). ClusterSource до 1.2.0 параметр не знает и отдаёт список
+        ``config.yaml`` — тогда фьючерсы импортируются непрерывным рядом.
+        """
+        body = self._get("/api/v1/instruments", {"kind": kind})
         items = body.get("instruments")
         if not isinstance(items, list):
             raise ClusterSourceError("ClusterSource: в ответе instruments нет списка")

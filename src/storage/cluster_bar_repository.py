@@ -115,6 +115,22 @@ _LATEST = """NOT EXISTS (
       AND n.generation > v.generation AND n.generation <= ?)"""
 _UNBOUNDED = 2**62
 
+# Один момент UID из двух ключей ClusterSource — непрерывного ряда и хранилища
+# контракта (SPEC-0019): берётся бар контракта (``instrument == secid``), если он
+# виден в поколении. Так архив непрерывного ряда, загруженный до перехода на
+# контракты, не даёт второго бара на ``uid``.
+_PREFERRED = """(v.cs_instrument = v.secid OR NOT EXISTS (
+    SELECT 1 FROM cluster_bar_versions AS o
+    WHERE o.instrument_uid = v.instrument_uid AND o.timeframe = v.timeframe
+      AND o.classifier_version = v.classifier_version AND o.open_time = v.open_time
+      AND o.cs_instrument = o.secid AND o.cs_instrument != v.cs_instrument
+      AND o.deleted = 0 AND o.generation <= ?
+      AND NOT EXISTS (
+        SELECT 1 FROM cluster_bar_versions AS n2
+        WHERE n2.cs_instrument = o.cs_instrument AND n2.timeframe = o.timeframe
+          AND n2.classifier_version = o.classifier_version AND n2.open_time = o.open_time
+          AND n2.generation > o.generation AND n2.generation <= ?)))"""
+
 
 @dataclass(frozen=True)
 class _Parsed:
@@ -475,13 +491,12 @@ class ClusterBarRepository:
         if after is not None:
             sql += " AND v.open_time > ?"
             params.append(fmt(after))
-        sql += " ORDER BY v.open_time, v.cs_instrument"
+        sql += " ORDER BY v.open_time, v.cs_instrument = v.secid DESC, v.cs_instrument"
         rows = self._read(f"SELECT v.open_time, v.bar_json {sql}", params)
         result: list[dict[str, Any]] = []
         previous = None
         for row in rows:
-            # Один момент из двух ключей ClusterSource (непрерывный и хранилище
-            # контракта) — один бар: первый по ключу.
+            # Страховка к _PREFERRED: один момент — один бар, бар контракта первым.
             if row["open_time"] == previous:
                 continue
             previous = row["open_time"]
@@ -501,9 +516,9 @@ class ClusterBarRepository:
     ) -> tuple[str, list[Any]]:
         sql = f"""FROM cluster_bar_versions AS v
             WHERE v.instrument_uid=? AND v.timeframe=? AND v.classifier_version=?
-              AND v.generation<=? AND v.deleted=0 AND {_LATEST}"""
+              AND v.generation<=? AND v.deleted=0 AND {_LATEST} AND {_PREFERRED}"""
         params: list[Any] = [instrument_uid, timeframe, classifier_version, generation,
-                             generation]
+                             generation, generation, generation]
         if start is not None:
             sql += " AND v.open_time >= ?"
             params.append(fmt(start))

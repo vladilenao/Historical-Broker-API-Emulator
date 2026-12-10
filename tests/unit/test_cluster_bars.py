@@ -112,6 +112,9 @@ class FakeClusterSource:
         self.version = VERSION
         self.classifier = dict(CLASSIFIER)
         self.down = False
+        #: Строки ``/instruments?kind=all`` ClusterSource 1.2.0; ``None`` — список
+        #: ``config.yaml`` ClusterSource до 1.2.0 (только ключ и тип).
+        self.rows: list[dict] | None = None
 
     def put(self, *bars: dict) -> None:
         for item in bars:
@@ -121,9 +124,12 @@ class FakeClusterSource:
     def remove(self, instrument: str, timeframe: str, open_time: datetime) -> None:
         del self.store[(instrument, timeframe)][open_time]
 
-    def instruments(self) -> list[dict]:
+    def instruments(self, kind: str = "all") -> list[dict]:
+        assert kind == "all"
         if self.down:
             raise ClusterSourceError("ClusterSource недоступен: connection refused")
+        if self.rows is not None:
+            return copy.deepcopy(self.rows)
         return [{"instrument": name, "type": kind} for name, kind in self.types.items()]
 
     def bars(self, instrument: str, timeframe: str, start: datetime, end: datetime) -> dict:
@@ -693,6 +699,144 @@ def test_verify_warns_about_contract_days_without_bars(tmp_path):
     conn.close()
 
 
+# --- Контракты фьючерсов (ClusterSource 1.2.0, SPEC-0019) --------------------------
+
+
+def _row(name, kind, *, data_from=None, underlying=None, window=None, ident=None) -> dict:
+    """Строка ``/instruments?kind=all`` ClusterSource 1.2.0."""
+    return {
+        "instrument": name, "id": ident or name, "type": kind, "data_from": data_from,
+        "underlying": underlying,
+        "window": None if window is None else {"from": window[0], "to": window[1]},
+    }
+
+
+def test_continuous_futures_are_replaced_by_contract_storages(tmp_path):
+    now = datetime(2026, 10, 1, 12, 0)
+    path, conn = _setup(tmp_path)
+    fake = FakeClusterSource({})
+    fake.rows = [
+        _row("SBER", "share", data_from="2026-08-08"),
+        _row("Si_CONTINUOUS", "continuous_futures", data_from="2026-08-08", ident="Si"),
+        _row("SiU6", "futures_contract", data_from="2026-08-08", underlying="Si",
+             window=("2026-03-20", "2026-09-17")),
+        _row("SiZ6", "futures_contract", data_from="2026-08-08", underlying="Si",
+             window=("2026-06-19", "2026-12-17")),
+        # Актив без хранилищ контрактов (contracts: 0) — непрерывным рядом.
+        _row("BR_CONTINUOUS", "continuous_futures", data_from="2026-09-20", ident="BR"),
+        # Ключ без данных у ClusterSource не запрашивается.
+        _row("GAZP", "share", data_from=None),
+    ]
+    clock = Clock(now)
+    service = _service(path, fake, instruments=("SBER", "Si_CONTINUOUS", "BR_CONTINUOUS", "GAZP"),
+                       start=datetime(2026, 1, 1), clock=clock)
+    while service.run_cycle():
+        pass
+    requested = {call[0] for call in fake.calls}
+    assert requested == {"SBER", "SiU6", "SiZ6", "BR_CONTINUOUS"}
+    starts = {name: min(call[2] for call in fake.calls if call[0] == name) for name in requested}
+    # Начало — data_from, а не …_FROM: пустые окна до него не запрашиваются.
+    assert starts["SBER"] == datetime(2026, 8, 8)
+    assert starts["BR_CONTINUOUS"] == datetime(2026, 9, 20)
+    # Истёкший контракт грузится только до конца своего окна.
+    assert max(call[3] for call in fake.calls if call[0] == "SiU6") == datetime(2026, 9, 18)
+    status = service.status()
+    assert status["replaced_by_contracts"] == {"Si_CONTINUOUS": ["SiU6", "SiZ6"]}
+    assert {pair["instrument"] for pair in status["pairs"]} == requested
+    assert all(pair["state"] == READY for pair in status["pairs"])
+
+    fake.calls.clear()
+    clock.now = now + timedelta(minutes=10)
+    service.run_cycle()
+    assert "SiU6" not in {call[0] for call in fake.calls}
+    conn.close()
+
+
+def test_archived_continuous_bar_yields_to_contract_bar(tmp_path):
+    card = _contract("uid-siz6", "SiZ6", "2025-12-19 07:00:00", "2026-12-17 15:00:00")
+    path, conn = _setup(tmp_path, instruments=[card])
+    moment = datetime(2026, 1, 19, 7)
+    # До перехода на контракты: непрерывный ряд (ClusterSource 1.1.0).
+    fake = FakeClusterSource({"Si_CONTINUOUS": "continuous_futures"})
+    fake.put(bar("Si_CONTINUOUS", "SiZ6", moment, label="DU2", uid="uid-siz6"))
+    clock = Clock(NOW)
+    service = _service(path, fake, instruments=("Si_CONTINUOUS",),
+                       start=datetime(2026, 1, 18), clock=clock)
+    service.run_cycle()
+    before = CandleRepository(conn).current_generation()
+
+    # ClusterSource 1.2.0: тот же бар — и в хранилище контракта SiZ6.
+    fake.rows = [
+        _row("Si_CONTINUOUS", "continuous_futures", data_from="2026-01-18", ident="Si"),
+        _row("SiZ6", "futures_contract", data_from="2026-01-18", underlying="Si",
+             window=("2025-12-19", "2026-12-17")),
+    ]
+    fake.put(bar("SiZ6", "SiZ6", moment, label="DU1", uid="uid-siz6"))
+    clock.now = NOW + timedelta(minutes=10)
+    service = _service(path, fake, instruments=("Si_CONTINUOUS",),
+                       start=datetime(2026, 1, 18), clock=clock)
+    service.run_cycle()
+    with TestClient(_app(conn, path, service)) as client:
+        current = _read(client, uid="uid-siz6")
+        assert [(item["instrument"], item["label"]) for item in current["bars"]] == [
+            ("SiZ6", "DU1")
+        ]
+        old = _read(client, uid="uid-siz6", generation=before)
+        assert [item["instrument"] for item in old["bars"]] == ["Si_CONTINUOUS"]
+        coverage = client.get("/api/v1/cluster-bars/coverage", params={
+            "instrument_id": "uid-siz6", "interval": "5m", "classifier_version": VERSION,
+        }).json()
+    assert coverage["count"] == 1
+    assert coverage["cs_instruments"] == ["SiZ6", "Si_CONTINUOUS"]
+    conn.close()
+
+
+def test_verify_has_no_roll_warnings_with_contract_storages(tmp_path):
+    readiness_now = datetime(2026, 10, 12, 12, 0)
+    conn = _db(tmp_path, _gold_chain())
+    path = tmp_path / "readiness.db"
+    fake = FakeClusterSource({})
+    fake.rows = [
+        _row("GOLD_CONTINUOUS", "continuous_futures", data_from="2026-08-01", ident="GD"),
+        _row("GD-Z6", "futures_contract", data_from="2026-08-01", underlying="GD",
+             window=("2026-07-01", "2026-10-09")),
+        _row("GD-H7", "futures_contract", data_from="2026-08-01", underlying="GD",
+             window=("2026-08-01", "2027-03-10")),
+    ]
+    day = datetime(2026, 9, 1, 7)
+    while day < datetime(2026, 10, 12):
+        # Хранилища держат оба контракта, в том числе в дни ролла 7–8 октября.
+        if day < datetime(2026, 10, 10):
+            fake.put(bar("GD-Z6", "GD-Z6", day, uid="gd-z6"))
+        if day >= datetime(2026, 9, 15):
+            fake.put(bar("GD-H7", "GD-H7", day, uid="gd-h7"))
+        day += timedelta(days=1)
+    service = _service(path, fake, instruments=("GOLD_CONTINUOUS",),
+                       start=datetime(2026, 8, 1), clock=Clock(readiness_now))
+    while service.run_cycle():
+        pass
+    assert "GOLD_CONTINUOUS" not in {call[0] for call in fake.calls}
+    report = check_readiness(conn, now=readiness_now, rules=[RULES],
+                             cluster_classifier_version=VERSION)
+    assert [issue.code for issue in report.families[0].issues
+            if issue.code.startswith("CLUSTER_BARS")] == []
+    conn.close()
+
+
+def test_unblocked_after_restart(tmp_path):
+    path, conn = _setup(tmp_path)
+    fake = FakeClusterSource({"SBER": "share"})
+    fake.errors = [ClusterSourceError("ключ", 401, "UNAUTHORIZED")]
+    _service(path, fake, start=datetime(2026, 1, 18)).run_cycle()
+    key = PairKey("SBER", "5m", VERSION)
+    assert ClusterBarRepository(path).state(key)["state"] == BLOCKED
+    # Ключ поправлен, сервис перезапущен — пара проверяется заново.
+    restarted = _service(path, fake, start=datetime(2026, 1, 18))
+    restarted.run_cycle()
+    assert restarted.repository.state(key)["state"] == READY
+    conn.close()
+
+
 def test_reset_treats_cluster_bars_as_archive(tmp_path):
     path, conn = _setup(tmp_path)
     fake = FakeClusterSource({"SBER": "share"})
@@ -728,7 +872,7 @@ def test_client_sends_bearer_window_and_reads_problem(monkeypatch):
                 BytesIO(json.dumps({"code": "BUSY", "title": "Занят",
                                     "detail": "слот занят"}).encode()),
             )
-        if request.full_url.endswith("/instruments"):
+        if request.full_url.endswith("/instruments?kind=all"):
             return BytesIO(b'{"instruments": [{"instrument": "SBER", "type": "share"}]}')
         return BytesIO(b'{"instrument": "SBER", "tf": "5m", "bars": []}')
 

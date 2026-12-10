@@ -80,6 +80,75 @@ class ClusterImportSettings:
         ]
 
 
+@dataclass(frozen=True)
+class SourceInstrument:
+    """Строка ``GET /api/v1/instruments?kind=all`` ClusterSource, нужная импорту."""
+
+    name: str
+    type: str | None
+    #: Первый UTC-день с данными (SPEC-0019 G-7); ``None`` — поле не пришло.
+    data_from: datetime | None
+    #: ``True`` — ClusterSource прислал ``data_from: null``: данных нет вовсе.
+    empty: bool
+    #: Конец окна хранилища контракта (полночь UTC после ``window.to``).
+    window_end: datetime | None
+
+
+def _day(value: Any) -> datetime | None:
+    if not isinstance(value, str) or not value:
+        return None
+    return datetime.fromisoformat(value[:10])
+
+
+def source_instrument(row: dict[str, Any]) -> SourceInstrument:
+    window = row.get("window") if isinstance(row.get("window"), dict) else None
+    window_to = _day(window.get("to")) if window else None
+    return SourceInstrument(
+        name=str(row.get("instrument")),
+        type=row.get("type"),
+        data_from=_day(row.get("data_from")),
+        empty="data_from" in row and row.get("data_from") is None,
+        window_end=None if window_to is None else window_to + timedelta(days=1),
+    )
+
+
+def expand_instruments(
+    configured: tuple[str, ...], rows: list[dict[str, Any]]
+) -> tuple[list[str], dict[str, list[str]], list[str]]:
+    """Ключи ClusterSource для импорта (SPEC-0019).
+
+    Непрерывный фьючерс, у актива которого есть хранилища контрактов,
+    заменяется ими: бары контрактов несут свой ``uid``, а одновременный импорт
+    непрерывного ряда дал бы на один ``uid`` два бара. Актив без хранилищ
+    (``contracts: 0``, или ClusterSource до 1.2.0) — непрерывным рядом.
+    Возвращает ключи, замены ``непрерывный → контракты`` и неизвестные ключи.
+    """
+    by_name = {str(row.get("instrument")): row for row in rows if isinstance(row, dict)}
+    contracts: dict[str, list[tuple[str, str]]] = {}
+    for row in by_name.values():
+        underlying = row.get("underlying")
+        if row.get("type") == "futures_contract" and underlying:
+            window = row.get("window") if isinstance(row.get("window"), dict) else {}
+            contracts.setdefault(str(underlying), []).append(
+                (str(window.get("from") or ""), str(row.get("instrument")))
+            )
+    names: list[str] = []
+    replaced: dict[str, list[str]] = {}
+    unknown: list[str] = []
+    for name in configured:
+        row = by_name.get(name)
+        if row is None:
+            unknown.append(name)
+            continue
+        storages = [key for _, key in sorted(contracts.get(str(row.get("id")), []))]
+        if row.get("type") == "continuous_futures" and storages:
+            replaced[name] = storages
+            names.extend(storages)
+        else:
+            names.append(name)
+    return list(dict.fromkeys(names)), replaced, unknown
+
+
 def parse_list(value: str) -> tuple[str, ...]:
     return tuple(item.strip() for item in value.split(",") if item.strip())
 
@@ -129,6 +198,12 @@ class ClusterImportService:
         self._lock = threading.Lock()
         self._thread: threading.Thread | None = None
         self._types: dict[str, str | None] = {}
+        self._sources: dict[str, SourceInstrument] = {}
+        self._keys: list[PairKey] | None = None
+        self._replaced: dict[str, list[str]] = {}
+        # Блокировка хранится в БД; после перезапуска (поправленных настроек)
+        # пара проверяется заново, а не остаётся заблокированной навсегда.
+        self._unblock_on_start = True
         self._last_error: str | None = None
         self._requests = 0
 
@@ -161,31 +236,46 @@ class ClusterImportService:
     # --- Цикл -----------------------------------------------------------------
 
     def prepare(self) -> list[PairKey]:
-        """Прогресс пар и типы инструментов ClusterSource; возвращает рабочие пары."""
-        for key in self.settings.keys:
-            self.repository.ensure_state(key, self.settings.start)
+        """Список ключей ClusterSource, прогресс пар; возвращает рабочие пары.
+
+        Начало загрузки пары — позже из ``…_FROM`` и ``data_from`` ключа: раньше
+        данных у ClusterSource нет, и пустые окна не запрашиваются.
+        """
         try:
             items = self.client.instruments()
         except ClusterSourceError as exc:
             self._fail_all(exc)
             raise
-        self._types = {
-            str(item.get("instrument")): item.get("type")
-            for item in items
-            if isinstance(item, dict)
+        rows = [item for item in items if isinstance(item, dict)]
+        self._sources = {
+            source.name: source for source in (source_instrument(row) for row in rows)
         }
+        self._types = {name: source.type for name, source in self._sources.items()}
+        names, self._replaced, unknown = expand_instruments(self.settings.instruments, rows)
+        version, timeframes = self.settings.classifier_version, self.settings.timeframes
+        keys = [PairKey(name, tf, version) for name in [*names, *unknown] for tf in timeframes]
         active = []
-        for key in self.settings.keys:
-            state = self.repository.state(key)
-            if state is None or state["state"] == BLOCKED:
-                continue
-            if key.cs_instrument not in self._types:
+        for key in keys:
+            source = self._sources.get(key.cs_instrument)
+            if source is not None and source.empty:
+                continue  # у ClusterSource нет данных этого ключа
+            start = self.settings.start
+            if source is not None and source.data_from is not None:
+                start = max(start, source.data_from)
+            state = self.repository.ensure_state(key, start)
+            if self._unblock_on_start and state["state"] == BLOCKED:
+                self.repository.set_state(key, BACKFILLING, None)
+                state = {**state, "state": BACKFILLING}
+            if source is None:
                 self.repository.set_state(
                     key, BLOCKED,
                     f"Инструмента {key.cs_instrument} нет в config.yaml ClusterSource",
                 )
                 continue
-            active.append(key)
+            if state["state"] != BLOCKED:
+                active.append(key)
+        self._keys = [key for key in keys if self.repository.state(key) is not None]
+        self._unblock_on_start = False
         return active
 
     def run_cycle(self) -> bool:
@@ -291,7 +381,7 @@ class ClusterImportService:
         state = self.repository.state(key)
         assert state is not None
         start = parse_ts(state["fetched_through"])
-        limit = closed_until(self._clock(), key.timeframe)
+        limit = self._limit(key)
         end = min(start + WINDOW_LIMITS[key.timeframe], limit)
         if start >= end:
             return
@@ -303,7 +393,7 @@ class ClusterImportService:
         state = self.repository.state(key)
         assert state is not None
         now = self._clock()
-        limit = closed_until(now, key.timeframe)
+        limit = self._limit(key)
         fetched = parse_ts(state["fetched_through"])
         floor = now - timedelta(days=self.settings.refresh_days)
         start = fetched
@@ -357,6 +447,21 @@ class ClusterImportService:
 
     # --- Состояние ------------------------------------------------------------
 
+    def _limit(self, key: PairKey) -> datetime:
+        """До куда грузить пару: граница закрытых баров, у контракта — конец окна.
+
+        Окно хранилища контракта кончается его последним днём торгов (SPEC-0019):
+        истёкший контракт больше не запрашивается каждый цикл.
+        """
+        limit = closed_until(self._clock(), key.timeframe)
+        source = self._sources.get(key.cs_instrument)
+        if source is not None and source.window_end is not None:
+            limit = min(limit, source.window_end)
+        return limit
+
+    def _active_keys(self) -> list[PairKey]:
+        return self.settings.keys if self._keys is None else self._keys
+
     def _matcher(self) -> InstrumentMatcher:
         return InstrumentMatcher(self.repository.instruments())
 
@@ -368,7 +473,7 @@ class ClusterImportService:
         state = self.repository.state(key)
         if state is None:
             return 0
-        span = closed_until(self._clock(), key.timeframe) - parse_ts(state["fetched_through"])
+        span = self._limit(key) - parse_ts(state["fetched_through"])
         if span <= timedelta(0):
             return 0
         return math.ceil(span / WINDOW_LIMITS[key.timeframe])
@@ -379,14 +484,14 @@ class ClusterImportService:
     def _fail_all(self, exc: ClusterSourceError) -> None:
         self._last_error = str(exc)
         state = _failure_state(exc)
-        for key in self.settings.keys:
+        for key in self._active_keys():
             current = self._pair_state(key)
             if current is not None and current != BLOCKED:
                 self.repository.set_state(key, state, str(exc))
 
     def pairs(self) -> list[dict[str, Any]]:
         result = []
-        for key in self.settings.keys:
+        for key in self._active_keys():
             state = self.repository.state(key)
             if state is None:
                 continue
@@ -438,6 +543,7 @@ class ClusterImportService:
             "pairs": self.pairs(),
             "unmapped": unmapped,
             "uid_mismatches": mismatches,
+            "replaced_by_contracts": self._replaced,
         }
 
 
