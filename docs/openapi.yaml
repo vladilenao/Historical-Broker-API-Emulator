@@ -72,6 +72,10 @@ tags:
     description: Сводка локального хранилища — что скачано, с какой по какую дату и где пропуски. Read-only, без обращения к Tinkoff.
   - name: data-quality
     description: Офлайн-отчёт качества истории на снимке; паузы не являются доказанными потерями данных.
+  - name: cluster-bars
+    description: |
+      Кластерные бары ClusterSource (SPEC-0017), импортированные в эмулятор и закреплённые
+      в снимке вместе со свечами и расписаниями. Проект — docs/cluster-bars-import-design.md.
 
 paths:
   /api/v1/history/data-quality/report:
@@ -693,6 +697,223 @@ paths:
           content:
             application/json:
               schema: {$ref: "#/components/schemas/Error"}
+
+  /api/v1/cluster-bars:
+    get:
+      tags: [cluster-bars]
+      summary: Кластерные бары инструмента на снимке
+      description: |
+        UID-маршрут для исторического режима My_roBot — то же исключение из правила
+        «новое — только в type+ticker API», что и `/api/v1/trading-schedules`: робот
+        читает историю по UID контракта и закрепляет её `snapshot_generation`.
+
+        Бары импортированы из ClusterSource `GET /api/v1/bars` и сопоставлены с UID
+        карточки эмулятора по `secid` и торговой дате бара. Каждый элемент `bars` —
+        `ClusterBar` ClusterSource без `_links`, поля и значения не меняются: робот
+        разбирает его тем же кодом, что запись потока `cluster.bars`. Отдаётся
+        последняя видимая в снимке версия каждого бара; бары разных
+        `classifier_version` никогда не смешиваются. Бары с любыми `quality` и
+        `revision` входят в ответ; бар без меток (`NONE`) — данные, отсутствие бара —
+        «сделок не было» или «не импортировано» (различает `/coverage`).
+
+        Порядок — по `open_time` по возрастанию; границы `from`/`to` включительны.
+        Постраничность — как у `/api/v1/candles`: `next_cursor` передаётся как
+        `cursor`, `null` — последняя страница.
+      operationId: getClusterBars
+      x-status: planned
+      parameters:
+        - name: instrument_id
+          in: query
+          required: true
+          schema: {type: string, minLength: 1}
+          description: UID карточки эмулятора; у фьючерса — UID контракта.
+        - name: interval
+          in: query
+          required: true
+          schema: {$ref: "#/components/schemas/ClusterBarInterval"}
+          description: Таймфрейм бара. Не импортированный таймфрейм — пустой список, не ошибка.
+        - name: classifier_version
+          in: query
+          required: true
+          schema: {type: string, minLength: 1, example: bars-v1}
+          description: Версия классификатора ClusterSource. Обязательна, чтобы повтор прогона не зависел от текущих настроек эмулятора.
+        - name: from
+          in: query
+          required: false
+          schema: {type: string}
+          description: Начало по `open_time` включительно, наивный UTC или ISO 8601 со смещением.
+        - name: to
+          in: query
+          required: false
+          schema: {type: string}
+          description: Конец по `open_time` включительно.
+        - name: snapshot_generation
+          in: query
+          required: false
+          schema: {type: integer, minimum: 0}
+          description: Номер снимка из POST /api/v1/market-import/sync; не больше текущего. Без него — текущее поколение.
+        - name: limit
+          in: query
+          required: false
+          schema: {type: integer, minimum: 1, maximum: 200000, default: 20000}
+        - name: cursor
+          in: query
+          required: false
+          schema: {type: string}
+          description: "`next_cursor` предыдущей страницы — `open_time` последнего бара; следующая страница строго после него."
+      responses:
+        "200":
+          description: Бары UID, таймфрейма и версии классификатора, видимые в снимке.
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/ClusterBarsResponse"}
+              example:
+                instrument_id: uid-sih6
+                interval: 5m
+                classifier_version: bars-v1
+                classifier: {version: bars-v1, level_step_ticks: 1, min_body_levels: 1, super_min_gap_levels: 1, poc_tie: nearest_to_body}
+                from: "2026-01-12 00:00:00"
+                to: "2026-01-12 23:59:59"
+                snapshot_generation: 42
+                count: 1
+                next_cursor: null
+                bars:
+                  - instrument: Si_CONTINUOUS
+                    secid: SiH6
+                    timeframe: 5m
+                    open_time: "2026-01-12T07:05:00.000000Z"
+                    revision: final
+                    quality: ok
+                    quality_reasons: []
+                    classifier_version: bars-v1
+                    open: 78012
+                    high: 78040
+                    low: 77995
+                    close: 78031
+                    volume: 48210
+                    delta: 2230
+                    level_step: 1
+                    poc_price: 78000
+                    poc_body_pos: -0.6316
+                    poc_bar_pos: 0.1111
+                    label: DU1
+                    kind: D
+                    direction: U
+                    grade: 1
+                    none_reason: null
+                    gap_levels: 11
+                    super: true
+                    delta_effect: strengthens
+                    delta_peak_pos: 0.7778
+        "400":
+          description: |
+            `INVALID_INTERVAL` — интервал вне 1m/5m/15m/1h; `INVALID_TIME_RANGE` — from позже to;
+            `INVALID_SNAPSHOT` — snapshot_generation больше текущего; `INVALID_PAGE_LIMIT` —
+            limit вне границ; `VALIDATION_ERROR` — нет обязательного параметра.
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/Error"}
+        "404":
+          description: "`INSTRUMENT_NOT_FOUND` — UID нет в каталоге эмулятора."
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/Error"}
+
+  /api/v1/cluster-bars/coverage:
+    get:
+      tags: [cluster-bars]
+      summary: Покрытие кластерными барами на снимке
+      description: |
+        Что прогон может проверить в предпроверке: окна импорта, видимые в снимке
+        (внутри окна отсутствие бара — «сделок не было», вне окон — «не импортировано»),
+        границы и число баров, до какого момента все бары `final`, счётчики качества.
+        Параметры — как у `/api/v1/cluster-bars`.
+      operationId: getClusterBarsCoverage
+      x-status: planned
+      parameters:
+        - {name: instrument_id, in: query, required: true, schema: {type: string, minLength: 1}}
+        - {name: interval, in: query, required: true, schema: {$ref: "#/components/schemas/ClusterBarInterval"}}
+        - {name: classifier_version, in: query, required: true, schema: {type: string, minLength: 1}}
+        - {name: from, in: query, required: false, schema: {type: string}}
+        - {name: to, in: query, required: false, schema: {type: string}}
+        - {name: snapshot_generation, in: query, required: false, schema: {type: integer, minimum: 0}}
+      responses:
+        "200":
+          description: Покрытие UID кластерными барами.
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/ClusterBarsCoverage"}
+              example:
+                instrument_id: uid-sih6
+                interval: 5m
+                classifier_version: bars-v1
+                snapshot_generation: 42
+                cs_instruments: [Si_CONTINUOUS]
+                imported:
+                  - {from: "2024-01-01 00:00:00", to: "2026-12-10 09:55:00"}
+                first_bar: "2025-12-16 07:00:00"
+                last_bar: "2026-03-17 20:45:00"
+                count: 10512
+                final_through: "2026-03-17 20:50:00"
+                preliminary: 0
+                quality_not_ok: 41
+                labels_none: 702
+                trading_days: 63
+        "400":
+          description: Как у `/api/v1/cluster-bars`.
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/Error"}
+        "404":
+          description: "`INSTRUMENT_NOT_FOUND` — UID нет в каталоге эмулятора."
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/Error"}
+
+  /api/v1/cluster-import/status:
+    get:
+      tags: [cluster-bars]
+      summary: Состояние импорта кластерных баров
+      description: |
+        Пары инструмент × таймфрейм, прогресс первичной загрузки, хвост `preliminary`,
+        ошибки и `secid` без сопоставленного UID. К ClusterSource не обращается;
+        ключ ClusterSource не показывается.
+      operationId: getClusterImportStatus
+      x-status: planned
+      responses:
+        "200":
+          description: Состояние импорта.
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/ClusterImportStatus"}
+              examples:
+                enabled:
+                  value:
+                    enabled: true
+                    url: http://127.0.0.1:8103
+                    classifier_version: bars-v1
+                    from: "2024-01-01"
+                    last_error: null
+                    pairs:
+                      - instrument: Si_CONTINUOUS
+                        timeframe: 5m
+                        state: backfilling
+                        fetched_through: "2025-06-02 00:00:00"
+                        final_through: "2025-06-02 00:00:00"
+                        windows_left: 79
+                        final_changed: 0
+                        last_success_at: "2026-12-10T09:41:12Z"
+                        last_error: null
+                    unmapped:
+                      - instrument: Si_CONTINUOUS
+                        secid: SiH4
+                        reason: no_card
+                        first_day: "2024-01-03"
+                        last_day: "2024-03-19"
+                        bars: 8730
+                        hint: "historical-broker instrument sync --ticker SiH4 --type future"
+                disabled:
+                  value: {enabled: false}
 
   /api/v1/instruments/{instrument_id}:
     get:
@@ -1527,6 +1748,14 @@ paths:
 
         Если My Robot не публикует ленту расписаний (404), свечной импорт не
         блокируется: `schedules.state` равен `unsupported`.
+
+        **Планируется (кластерные бары, `x-status` поля — planned):** если включён
+        импорт кластерных баров, после обеих лент догоняется хвост каждой пары в
+        состоянии `ready` (новые бары и замена `preliminary` на `final`), и только затем
+        читается `snapshot_generation` — номер закрепляет и бары. Пара в первичной
+        загрузке синхронизацию не задерживает (`state: backfilling`). Недоступный
+        ClusterSource не проваливает синхронизацию: `cluster_bars.synchronized` равен
+        false, `last_error` заполнен; смысл верхнего `synchronized` не меняется.
       operationId: syncMarketImport
       x-status: implemented
       responses:
@@ -1543,6 +1772,20 @@ paths:
                 synchronized: true
                 snapshot_generation: 4
                 schedules: {state: ready, after_id: 18, last_error: null}
+                cluster_bars:
+                  enabled: true
+                  classifier_version: bars-v1
+                  synchronized: true
+                  pairs:
+                    - instrument: SBER
+                      timeframe: 5m
+                      state: ready
+                      fetched_through: "2026-12-10 09:55:00"
+                      final_through: "2026-12-09 21:00:00"
+                      windows_left: 0
+                      final_changed: 0
+                      last_success_at: "2026-12-10T09:55:07Z"
+                      last_error: null
                 source:
                   producer_id: robot-A
                   after_id: 130
@@ -2785,6 +3028,179 @@ components:
             state: {type: string, description: ready | unsupported}
             after_id: {type: integer, description: Курсор schedule_change_id.}
             last_error: {type: string, nullable: true}
+        cluster_bars:
+          $ref: "#/components/schemas/ClusterBarsSync"
+
+    ClusterBarsSync:
+      type: object
+      x-status: planned
+      description: "Кластерные бары в синхронизации перед прогоном. При выключенном импорте — только `enabled: false`."
+      required: [enabled]
+      properties:
+        enabled: {type: boolean}
+        classifier_version: {type: string}
+        synchronized:
+          type: boolean
+          description: У всех пар хвост догнан до момента синхронизации; false — первичная загрузка не закончена или ClusterSource недоступен.
+        last_error: {type: string, nullable: true}
+        pairs:
+          type: array
+          items: {$ref: "#/components/schemas/ClusterImportPair"}
+
+    ClusterImportPair:
+      type: object
+      required: [instrument, timeframe, state, fetched_through, final_through, windows_left, final_changed, last_success_at, last_error]
+      properties:
+        instrument: {type: string, description: Ключ хранения ClusterSource.}
+        timeframe: {$ref: "#/components/schemas/ClusterBarInterval"}
+        state:
+          type: string
+          enum: [backfilling, ready, blocked, error]
+          description: "blocked — нужна правка настроек (ключ, инструмент, таймфрейм, версия или параметры классификатора); error — временный сбой, повтор в следующем цикле."
+        fetched_through: {type: string, nullable: true, description: Конец последнего окна первичной загрузки, наивный UTC.}
+        final_through: {type: string, nullable: true, description: До этого момента все бары пары final.}
+        windows_left: {type: integer, minimum: 0, description: Окон первичной загрузки до текущего момента.}
+        final_changed: {type: integer, minimum: 0, description: Сколько раз ClusterSource изменил уже final-бар.}
+        last_success_at: {type: string, nullable: true}
+        last_error: {type: string, nullable: true}
+
+    ClusterImportStatus:
+      type: object
+      x-status: planned
+      required: [enabled]
+      properties:
+        enabled: {type: boolean}
+        url: {type: string, description: Адрес ClusterSource; ключ не показывается.}
+        classifier_version: {type: string}
+        from: {type: string, format: date, description: Начало загружаемой истории.}
+        last_error: {type: string, nullable: true}
+        pairs:
+          type: array
+          items: {$ref: "#/components/schemas/ClusterImportPair"}
+        unmapped:
+          type: array
+          description: secid, бары которых сохранены, но не сопоставлены UID и потому не видны при чтении.
+          items:
+            type: object
+            required: [instrument, secid, reason, first_day, last_day, bars]
+            properties:
+              instrument: {type: string}
+              secid: {type: string, nullable: true}
+              reason: {type: string, enum: [no_card, ambiguous, no_secid, uid_mismatch]}
+              first_day: {type: string, format: date}
+              last_day: {type: string, format: date}
+              bars: {type: integer}
+              hint: {type: string, nullable: true}
+
+    ClusterBarInterval:
+      type: string
+      enum: ["1m", "5m", "15m", "1h"]
+      description: Таймфреймы кластерных баров ClusterSource; сетка — UTC от эпохи, как у свечей.
+
+    ClusterBarClassifier:
+      type: object
+      description: Параметры классификатора ClusterSource, с которыми посчитаны бары (объект `classifier` ответа `/api/v1/bars`).
+      required: [version, level_step_ticks, min_body_levels, super_min_gap_levels, poc_tie]
+      properties:
+        version: {type: string}
+        level_step_ticks: {type: integer, minimum: 1}
+        min_body_levels: {type: integer, minimum: 1}
+        super_min_gap_levels: {type: integer, minimum: 0}
+        poc_tie: {type: string, enum: [nearest_to_body]}
+
+    ClusterBar:
+      type: object
+      additionalProperties: false
+      description: |
+        Закрытый бар ClusterSource (SPEC-0017, схема `ClusterBar` в
+        cluster-source-read.openapi.yaml) без `_links`. Эмулятор хранит и отдаёт его
+        без изменений; описание полей — в контракте ClusterSource.
+      required: [instrument, secid, timeframe, open_time, revision, quality, quality_reasons,
+                 classifier_version, open, high, low, close, volume, delta, level_step,
+                 poc_price, poc_body_pos, poc_bar_pos, label, kind, direction, grade,
+                 none_reason, gap_levels, super, delta_effect, delta_peak_pos]
+      properties:
+        instrument: {type: string, description: Ключ хранения ClusterSource.}
+        secid: {type: string, nullable: true, description: Тикер биржи дня бара; по нему бар сопоставлен с UID.}
+        timeframe: {$ref: "#/components/schemas/ClusterBarInterval"}
+        open_time: {type: string, format: date-time, description: Начало бара, ISO 8601 UTC с Z, как у ClusterSource.}
+        revision: {type: string, enum: [preliminary, final]}
+        quality: {type: string, enum: [ok, degraded, gap]}
+        quality_reasons: {type: array, items: {type: string}}
+        classifier_version: {type: string}
+        open: {type: number}
+        high: {type: number}
+        low: {type: number}
+        close: {type: number}
+        volume: {type: integer}
+        delta: {type: integer}
+        level_step: {type: number}
+        poc_price: {type: number, nullable: true}
+        poc_body_pos: {type: number, nullable: true}
+        poc_bar_pos: {type: number, nullable: true}
+        label: {type: string, enum: [DU1, DU2, DU3, SU1, SU2, SU3, DD1, DD2, DD3, SD1, SD2, SD3, NONE]}
+        kind: {type: string, nullable: true, enum: [D, S, null]}
+        direction: {type: string, nullable: true, enum: [U, D, null]}
+        grade: {type: integer, nullable: true, enum: [1, 2, 3, null]}
+        none_reason: {type: string, nullable: true, enum: [quality, no_levels, doji, poc_tie, poc_middle, null]}
+        gap_levels: {type: integer, nullable: true, minimum: 0}
+        super: {type: boolean}
+        delta_effect: {type: string, nullable: true, enum: [strengthens, weakens, null]}
+        delta_peak_pos: {type: number, nullable: true, minimum: 0, maximum: 1}
+
+    ClusterBarsResponse:
+      type: object
+      x-status: planned
+      required: [instrument_id, interval, classifier_version, classifier, from, to, snapshot_generation, count, next_cursor, bars]
+      properties:
+        instrument_id: {type: string}
+        interval: {$ref: "#/components/schemas/ClusterBarInterval"}
+        classifier_version: {type: string}
+        classifier:
+          allOf:
+            - $ref: "#/components/schemas/ClusterBarClassifier"
+          nullable: true
+          description: null — у UID нет баров этой версии.
+        from: {type: string, nullable: true}
+        to: {type: string, nullable: true}
+        snapshot_generation: {type: integer}
+        count: {type: integer}
+        next_cursor: {type: string, nullable: true}
+        bars:
+          type: array
+          items: {$ref: "#/components/schemas/ClusterBar"}
+
+    ClusterBarsCoverage:
+      type: object
+      x-status: planned
+      required: [instrument_id, interval, classifier_version, snapshot_generation, cs_instruments, imported,
+                 first_bar, last_bar, count, final_through, preliminary, quality_not_ok, labels_none, trading_days]
+      properties:
+        instrument_id: {type: string}
+        interval: {$ref: "#/components/schemas/ClusterBarInterval"}
+        classifier_version: {type: string}
+        snapshot_generation: {type: integer}
+        cs_instruments:
+          type: array
+          items: {type: string}
+          description: Ключи ClusterSource, бары которых сопоставлены UID в снимке.
+        imported:
+          type: array
+          description: Объединённые окна импорта этих ключей, видимые в снимке и обрезанные по from/to; полуинтервалы [from, to).
+          items:
+            type: object
+            required: [from, to]
+            properties:
+              from: {type: string}
+              to: {type: string}
+        first_bar: {type: string, nullable: true}
+        last_bar: {type: string, nullable: true}
+        count: {type: integer}
+        final_through: {type: string, nullable: true, description: До этого момента все бары UID в диапазоне final.}
+        preliminary: {type: integer}
+        quality_not_ok: {type: integer}
+        labels_none: {type: integer}
+        trading_days: {type: integer, description: Торговых дат МСК хотя бы с одним баром.}
 
     ScheduleImportSource:
       type: object
