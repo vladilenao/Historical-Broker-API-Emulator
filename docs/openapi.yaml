@@ -1764,6 +1764,12 @@ paths:
         Если My Robot не публикует ленту расписаний (404), свечной импорт не
         блокируется: `schedules.state` равен `unsupported`.
 
+        `synchronized: true` и для источника, у которого начало журнала удалено
+        роботом до первого подключения (`source.state: incomplete`), когда хвост
+        догнан: `journal_from` говорит, с какого `change_id` и даты журнал есть,
+        данные раньше — из загрузок брокера. Разрыв хвоста после начала импорта
+        (`CURSOR_EXPIRED`), смена `producer_id` и недоступный источник — `409`/`503`.
+
         **Кластерные бары:** если включён импорт кластерных баров, после обеих лент догоняется хвост каждой пары в
         состоянии `ready` (новые бары и замена `preliminary` на `final`), и только затем
         читается `snapshot_generation` — номер закрепляет и бары. Пара в первичной
@@ -1784,6 +1790,12 @@ paths:
                 target_change_id: 130
                 after_id: 130
                 synchronized: true
+                journal_from:
+                  after_id: 100
+                  change_id: 101
+                  recorded_at: "2026-12-04T04:07:12Z"
+                  complete: false
+                  earlier: broker_downloads
                 snapshot_generation: 4
                 schedules: {state: ready, after_id: 18, last_error: null}
                 cluster_bars:
@@ -1803,10 +1815,16 @@ paths:
                 source:
                   producer_id: robot-A
                   after_id: 130
-                  min_after_id: 0
+                  min_after_id: 100
                   max_change_id: 130
                   acknowledged_through: 130
-                  state: ready
+                  state: incomplete
+                  journal_from:
+                    after_id: 100
+                    change_id: 101
+                    recorded_at: "2026-12-04T04:07:12Z"
+                    complete: false
+                    earlier: broker_downloads
                   lag_changes: 0
                   conflicts: 0
                   missing_instruments: 1
@@ -3026,7 +3044,14 @@ components:
         acknowledged_through: {type: integer}
         last_success_at: {type: string, nullable: true}
         last_error: {type: string, nullable: true}
-        state: {type: string, description: ready | pending | blocked | error}
+        state:
+          type: string
+          description: |
+            ready | incomplete | blocked | error. incomplete — начало журнала My Robot удалено
+            до первого подключения (см. journal_from); догнанный хвост такого источника
+            закрепляет снимок.
+        journal_from:
+          $ref: "#/components/schemas/ImportJournalFrom"
         lag_changes: {type: integer}
         conflicts: {type: integer}
         missing_instruments: {type: integer}
@@ -3037,7 +3062,13 @@ components:
         producer_id: {type: string}
         target_change_id: {type: integer}
         after_id: {type: integer}
-        synchronized: {type: boolean}
+        synchronized:
+          type: boolean
+          description: |
+            Журнал догнан до target_change_id без разрыва от journal_from, источник ready или
+            incomplete. Разрыв хвоста, смена producer_id и недоступный источник — ошибка запроса.
+        journal_from:
+          $ref: "#/components/schemas/ImportJournalFrom"
         snapshot_generation: {type: integer}
         source:
           $ref: "#/components/schemas/ImportSource"
@@ -3262,6 +3293,22 @@ components:
         quality_not_ok: {type: integer}
         labels_none: {type: integer}
         trading_days: {type: integer, description: Торговых дат МСК хотя бы с одним баром.}
+
+    ImportJournalFrom:
+      type: object
+      nullable: true
+      description: С какого изменения и даты у эмулятора есть журнал My Robot.
+      required: [after_id, change_id, recorded_at, complete, earlier]
+      properties:
+        after_id: {type: integer, description: Курсор начала — min_after_id робота при первом подключении.}
+        change_id: {type: integer, nullable: true, description: Первое применённое изменение.}
+        recorded_at: {type: string, nullable: true, description: Время записи первого изменения у робота, UTC.}
+        complete: {type: boolean, description: Журнал есть с самого начала (after_id = 0).}
+        earlier:
+          type: string
+          nullable: true
+          enum: [broker_downloads, null]
+          description: Откуда данные раньше журнала; null у полного журнала.
 
     ScheduleImportSource:
       type: object

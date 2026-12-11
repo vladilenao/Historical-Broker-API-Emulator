@@ -320,20 +320,109 @@ def test_unknown_exported_interval_state_stops_import(tmp_path):
     conn.close()
 
 
-def test_truncated_initial_journal_is_not_reported_as_synchronized(tmp_path):
+class TruncatedExport(FakeExport):
+    """Журнал робота, у которого начало (курсоры 1–5) удалено сроком хранения."""
+
+    min_after_id = 5
+
+    def source(self) -> dict:
+        source = super().source()
+        source["min_after_id"] = self.min_after_id
+        source["max_change_id"] = max(source["max_change_id"], self.min_after_id)
+        return source
+
+
+def test_truncated_journal_pins_snapshot_once_tail_is_caught_up(tmp_path):
+    _, conn, repo = _setup(tmp_path)
+    fake = TruncatedExport([candle_change(6, 1, "101.50"), candle_change(7, 2, "101.75")])
+    service = _service(repo, fake)
+    app = create_app(ApiDeps(candles=CandleRepository(conn),
+                             instruments=InstrumentRepository(conn), market_import=service))
+    with TestClient(app) as client:
+        result = client.post("/api/v1/market-import/sync").json()
+        assert (result["after_id"], result["target_change_id"]) == (7, 7)
+        assert result["source"]["state"] == "incomplete"
+        assert result["synchronized"] is True
+        assert isinstance(result["snapshot_generation"], int)
+        journal = {
+            "after_id": 5, "change_id": 6, "recorded_at": "2026-10-09T09:02:03Z",
+            "complete": False, "earlier": "broker_downloads",
+        }
+        assert result["journal_from"] == journal
+        status = client.get("/api/v1/market-import/status").json()
+        assert status["source"]["journal_from"] == journal
+    conn.close()
+
+
+def test_complete_journal_reports_its_start(tmp_path):
+    _, conn, repo = _setup(tmp_path)
+    result = _service(repo, FakeExport([candle_change(1, 1, "101.50")])).sync_once()
+    assert result["synchronized"] is True
+    assert result["source"]["state"] == "ready"
+    assert result["journal_from"] == {
+        "after_id": 0, "change_id": 1, "recorded_at": "2026-10-09T09:02:03Z",
+        "complete": True, "earlier": None,
+    }
+    conn.close()
+
+
+def test_truncated_journal_is_not_synchronized_before_tail_is_caught_up(tmp_path):
     _, conn, repo = _setup(tmp_path)
 
-    class TruncatedExport(FakeExport):
-        def source(self) -> dict:
-            return {
-                "producer_id": PRODUCER, "schema_version": 2,
-                "min_after_id": 5, "max_change_id": 5,
-            }
+    class StuckExport(TruncatedExport):
+        def changes(self, producer_id: str, after_id: int, limit: int) -> dict:
+            raise ExportRequestError("My Robot недоступен: timeout")
 
-    result = _service(repo, TruncatedExport([])).sync_once()
-    assert result["after_id"] == 5
+    fake = StuckExport([candle_change(6, 1, "101.50")])
+    with pytest.raises(ExportRequestError):
+        _service(repo, fake).sync_once()
+    assert repo.source_state()["state"] == "error"
+    conn.close()
+
+
+def test_tail_gap_after_start_is_still_not_synchronized(tmp_path):
+    # Начало журнала недоступно законно, а разрыв после начала импорта — нет.
+    _, conn, repo = _setup(tmp_path)
+    fake = TruncatedExport([candle_change(6, 1, "101.50")])
+    service = _service(repo, fake)
+    assert service.sync_once()["synchronized"] is True
+    fake.events.append(candle_change(12, 2, "101.75"))
+    fake.min_after_id = 10  # робот удалил 7–10, не дождавшись эмулятора
+    app = create_app(ApiDeps(candles=CandleRepository(conn),
+                             instruments=InstrumentRepository(conn), market_import=service))
+    with TestClient(app) as client:
+        response = client.post("/api/v1/market-import/sync")
+        assert response.status_code == 409
+        status = client.get("/api/v1/market-import/status").json()
+    assert status["source"]["state"] == "blocked"
+    assert status["source"]["after_id"] == 6
+    conn.close()
+
+
+def test_incomplete_journal_survives_a_transient_error(tmp_path):
+    # Раньше после любой ошибки mark_checked ставил ready и терял признак
+    # недоступного начала журнала.
+    _, conn, repo = _setup(tmp_path)
+    fake = TruncatedExport([candle_change(6, 1, "101.50")])
+    service = _service(repo, fake)
+    service.sync_once()
+    repo.set_error("сеть", "error")
+    result = service.sync_once()
     assert result["source"]["state"] == "incomplete"
-    assert result["synchronized"] is False
+    assert result["journal_from"]["complete"] is False
+    conn.close()
+
+
+def test_journal_start_is_backfilled_for_a_source_registered_before_upgrade(tmp_path):
+    path, conn, repo = _setup(tmp_path)
+    fake = TruncatedExport([candle_change(6, 1, "101.50")])
+    _service(repo, fake).sync_once()
+    raw = sqlite3.connect(path)
+    raw.execute("DELETE FROM import_journal_starts")
+    raw.commit()
+    raw.close()
+    repo.register_source(fake.source())
+    assert repo.journal_from(PRODUCER)["after_id"] == 5
     conn.close()
 
 

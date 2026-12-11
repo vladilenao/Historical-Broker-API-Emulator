@@ -21,6 +21,9 @@ if TYPE_CHECKING:
 
 log = logging.getLogger("hbroker.market_import")
 
+#: Состояния источника, при которых догнанный журнал закрепляет снимок.
+SYNCHRONIZABLE_STATES = frozenset({"ready", "incomplete"})
+
 
 @dataclass(frozen=True)
 class ImportSettings:
@@ -123,7 +126,13 @@ class MarketImportService:
                 "producer_id": producer_id,
                 "target_change_id": target,
                 "after_id": after_id,
-                "synchronized": after_id >= target and source_state["state"] == "ready",
+                # incomplete — начало журнала удалено у робота до первого
+                # подключения; хвост от journal_from догнан без разрыва, поэтому
+                # снимок закрепляется. Разрыв хвоста (CURSOR_EXPIRED), смена
+                # producer_id и ошибки сюда не доходят: они бросают исключение.
+                "synchronized": after_id >= target
+                and source_state["state"] in SYNCHRONIZABLE_STATES,
+                "journal_from": source_state["journal_from"],
                 "snapshot_generation": snapshot_generation,
                 "source": source_state,
                 "schedules": schedules,

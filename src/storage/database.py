@@ -9,7 +9,7 @@ from sqlite3 import Connection
 
 from src.models import derive_base_code
 
-SCHEMA_VERSION = 9
+SCHEMA_VERSION = 10
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS instruments (
@@ -199,6 +199,16 @@ CREATE TABLE IF NOT EXISTS imported_interval_status (
     change_id        INTEGER NOT NULL,
     PRIMARY KEY (producer_id, source, instrument_uid, interval, open_time_utc)
 ) WITHOUT ROWID;
+
+-- С какого курсора у эмулятора есть журнал My Robot: start_after_id первого
+-- подключения к producer_id. Больше нуля — начало журнала у робота уже удалено
+-- сроком хранения, а данные раньше — из собственных загрузок у брокера. Пишется
+-- один раз: состояние источника (ready/incomplete/error) этот факт не хранит.
+CREATE TABLE IF NOT EXISTS import_journal_starts (
+    producer_id     TEXT PRIMARY KEY,
+    start_after_id  INTEGER NOT NULL,
+    registered_at   TEXT NOT NULL
+);
 
 CREATE TABLE IF NOT EXISTS missing_instruments (
     instrument_uid  TEXT PRIMARY KEY,
@@ -738,9 +748,9 @@ def initialize(conn: Connection, db_path: str | Path | None = None) -> None:
             conn.execute("DROP TRIGGER IF EXISTS candles_history_insert")
             conn.execute("DROP TRIGGER IF EXISTS candles_history_update")
             conn.commit()
-        # Схемы 8 и 9 только добавляют таблицы (восстановленные расписания,
-        # кластерные бары): прежние данные не меняются, поэтому резервная копия
-        # многогигабайтной базы не нужна.
+        # Схемы 8–10 только добавляют таблицы (восстановленные расписания,
+        # кластерные бары, начало журнала My Robot): прежние данные не меняются,
+        # поэтому резервная копия многогигабайтной базы не нужна.
         conn.executescript(SCHEMA)
         if conn.execute("SELECT COUNT(*) FROM canonical_candle_history").fetchone()[0] == 0:
             conn.execute(

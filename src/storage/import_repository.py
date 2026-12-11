@@ -164,6 +164,17 @@ class ImportRepository:
                    max_change_id=excluded.max_change_id""",
                 (producer_id, minimum, minimum, maximum, 0, "incomplete" if minimum else "ready"),
             )
+            # Начало журнала фиксируется при первом подключении. Источник,
+            # подключённый до появления таблицы, получает его по первому
+            # применённому изменению (журнал эмулятора не чистится).
+            conn.execute(
+                """INSERT OR IGNORE INTO import_journal_starts(producer_id,start_after_id,
+                   registered_at)
+                   SELECT ?, COALESCE(
+                       (SELECT MIN(change_id) - 1 FROM import_changes WHERE producer_id=?),
+                       (SELECT after_id FROM import_sources WHERE producer_id=?)), ?""",
+                (producer_id, producer_id, producer_id, datetime.now(UTC).isoformat()),
+            )
             row = conn.execute(
                 "SELECT * FROM import_sources WHERE producer_id=?", (producer_id,)
             ).fetchone()
@@ -178,6 +189,7 @@ class ImportRepository:
             if row is None:
                 return None
             result = dict(row)
+            result["journal_from"] = self._journal_from(conn, result["producer_id"])
             result["lag_changes"] = max(0, result["max_change_id"] - result["after_id"])
             result["conflicts"] = conn.execute("SELECT COUNT(*) FROM candle_conflicts").fetchone()[
                 0
@@ -188,6 +200,38 @@ class ImportRepository:
                 "WHERE i.instrument_id=m.instrument_uid)"
             ).fetchone()[0]
         return result
+
+    def journal_from(self, producer_id: str) -> dict[str, Any] | None:
+        with self._connect() as conn:
+            return self._journal_from(conn, producer_id)
+
+    @staticmethod
+    def _journal_from(conn: sqlite3.Connection, producer_id: str) -> dict[str, Any] | None:
+        """С какого изменения и даты у эмулятора есть журнал My Robot.
+
+        ``complete`` — журнал есть с самого начала (курсор 0). Иначе начало у
+        робота удалено, и данные раньше ``recorded_at`` — из загрузок брокера.
+        """
+        start = conn.execute(
+            "SELECT start_after_id FROM import_journal_starts WHERE producer_id=?",
+            (producer_id,),
+        ).fetchone()
+        if start is None:
+            return None
+        after_id = int(start[0])
+        first = conn.execute(
+            "SELECT change_id, recorded_at FROM import_changes WHERE producer_id=? "
+            "AND change_id>? ORDER BY change_id LIMIT 1",
+            (producer_id, after_id),
+        ).fetchone()
+        complete = after_id == 0
+        return {
+            "after_id": after_id,
+            "change_id": None if first is None else int(first[0]),
+            "recorded_at": None if first is None else first[1],
+            "complete": complete,
+            "earlier": None if complete else "broker_downloads",
+        }
 
     def current_generation(self) -> int:
         with self._connect() as conn:
@@ -210,7 +254,9 @@ class ImportRepository:
         with self._connect() as conn:
             conn.execute(
                 "UPDATE import_sources SET last_success_at=?, last_error=NULL, "
-                "state=CASE WHEN state='incomplete' THEN state ELSE 'ready' END "
+                "state=CASE WHEN EXISTS (SELECT 1 FROM import_journal_starts AS j "
+                "WHERE j.producer_id=import_sources.producer_id AND j.start_after_id>0) "
+                "THEN 'incomplete' ELSE 'ready' END "
                 "WHERE producer_id=?",
                 (datetime.now(UTC).isoformat(), producer_id),
             )
@@ -319,7 +365,9 @@ class ImportRepository:
                 self._apply_change(conn, producer_id, item)
             conn.execute(
                 "UPDATE import_sources SET after_id=?, last_success_at=?, last_error=NULL, "
-                "state=CASE WHEN state='incomplete' THEN state ELSE 'ready' END "
+                "state=CASE WHEN EXISTS (SELECT 1 FROM import_journal_starts AS j "
+                "WHERE j.producer_id=import_sources.producer_id AND j.start_after_id>0) "
+                "THEN 'incomplete' ELSE 'ready' END "
                 "WHERE producer_id=?",
                 (next_id, datetime.now(UTC).isoformat(), producer_id),
             )
