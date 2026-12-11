@@ -59,7 +59,8 @@ def sync_market_data(deps: Annotated[ApiDeps, Depends(_deps)]) -> dict:
     summary="Импортированные состояния интервалов",
     description=(
         "Последние состояния покрытия для UID и таймфрейма. pending и unresolved "
-        "означают, что полнота истории не подтверждена."
+        "означают, что полнота истории не подтверждена; исключение — unresolved с "
+        "доказательством source_absent:… (robot_state=source_absent, resolved=true)."
     ),
 )
 def get_import_intervals(

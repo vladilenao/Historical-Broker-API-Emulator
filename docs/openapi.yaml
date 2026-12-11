@@ -1824,7 +1824,10 @@ paths:
     get:
       tags: [market-import]
       summary: Импортированные состояния интервалов
-      description: Последние состояния покрытия для UID и таймфрейма. `pending`/`unresolved` — полнота не подтверждена.
+      description: |
+        Последние состояния покрытия для UID и таймфрейма. `pending`/`unresolved` — полнота не
+        подтверждена; исключение — `unresolved` с доказательством `source_absent:…` (схема экспорта
+        робота 4): `robot_state` = `source_absent`, `resolved` = true.
       operationId: getImportIntervals
       x-status: implemented
       parameters:
@@ -1862,8 +1865,10 @@ paths:
                     instrument_uid: uid-sber
                     interval: 1m
                     open_time_utc: "2025-12-30T09:59:00Z"
-                    state: ready
-                    evidence: observed
+                    state: unresolved
+                    robot_state: source_absent
+                    resolved: true
+                    evidence: "source_absent:checks=5:first=2025-12-30T10:01:00Z:last=2025-12-30T12:00:00Z"
                     observed_at: "2025-12-30T10:00:01Z"
                     change_id: 128
         "503":
@@ -3325,7 +3330,19 @@ components:
         instrument_uid: {type: string}
         interval: {type: string}
         open_time_utc: {type: string}
-        state: {type: string, description: ready | pending | unresolved}
+        state:
+          type: string
+          description: |
+            Состояние как в ленте `/changes` My Robot: scheduled_closed | confirmed_no_trade |
+            pending | unresolved.
+        robot_state:
+          type: string
+          description: |
+            Состояние в терминах My Robot: `source_absent` для `unresolved` с доказательством
+            `source_absent:…` (схема экспорта 4), иначе равно `state`.
+        resolved:
+          type: boolean
+          description: Интервал разрешён без свечи — scheduled_closed, confirmed_no_trade или source_absent.
         evidence: {type: string, nullable: true}
         observed_at: {type: string, nullable: true}
         change_id: {type: integer}

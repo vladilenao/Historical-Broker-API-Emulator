@@ -83,7 +83,9 @@ HISTORICAL_BROKER_IMPORT_TIMEOUT_SECONDS=10
 
 `GET /api/v1/market-import/status` показывает курсор, отставание и ошибки.
 `GET /api/v1/market-import/intervals` и `/conflicts` позволяют посмотреть
-состояния покрытия и расхождения для UID и таймфрейма.
+состояния покрытия и расхождения для UID и таймфрейма. Импорт принимает
+`schema_version` экспорта робота 1–4 (что изменилось в 3 и 4 — в
+[проекте интеграции](docs/market-data-export-integration.md#версии-схемы-экспорта)).
 `GET /api/v1/market-import/missing-instruments` показывает карточки в ожидании
 и ошибки их дозагрузки.
 `POST /api/v1/market-import/sync` остаётся диагностикой импорта и возвращает

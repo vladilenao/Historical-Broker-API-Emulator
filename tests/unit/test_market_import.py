@@ -84,6 +84,9 @@ def page(after: int, changes: list[dict]) -> dict:
 
 
 class FakeExport:
+    #: ``schema_version`` рыночной базы робота в ``GET /source``.
+    schema_version = 2
+
     def __init__(
         self,
         changes: list[dict],
@@ -100,7 +103,7 @@ class FakeExport:
     def source(self) -> dict:
         return {
             "producer_id": PRODUCER,
-            "schema_version": 2,
+            "schema_version": self.schema_version,
             "min_after_id": 0,
             "max_change_id": self.events[-1]["change_id"] if self.events else 0,
         }
@@ -243,6 +246,77 @@ def test_changed_producer_and_expired_cursor_stop_import(tmp_path):
     state = repo.source_state()
     assert state["after_id"] == 0
     assert state["state"] == "blocked"
+    conn.close()
+
+
+@pytest.mark.parametrize("version", [1, 2, 3, 4])
+def test_robot_export_schemas_up_to_4_are_accepted(tmp_path, version):
+    # 3 — лента расписаний, 4 — «у источника нет»: формат /changes прежний.
+    _, conn, repo = _setup(tmp_path)
+    state = repo.register_source({
+        "producer_id": PRODUCER, "schema_version": version, "min_after_id": 0,
+        "max_change_id": 0,
+    })
+    assert state["producer_id"] == PRODUCER
+    with pytest.raises(ImportContractError, match="Неподдерживаемая версия схемы экспорта: 5"):
+        repo.register_source({
+            "producer_id": PRODUCER, "schema_version": 5, "min_after_id": 0,
+            "max_change_id": 0,
+        })
+    conn.close()
+
+
+def test_source_absent_keeps_its_meaning_and_later_candle_wins(tmp_path):
+    _, conn, repo = _setup(tmp_path)
+    absent = status_change(1)
+    absent["interval_status"].update(
+        state="unresolved",
+        evidence="source_absent:checks=5:first=2026-10-09T09:02:00Z:last=2026-10-09T11:00:00Z",
+    )
+    waiting = status_change(2)
+    waiting["interval_status"].update(
+        open_time_utc="2026-10-09T09:02:00Z", state="unresolved",
+        evidence="recovery_round_exhausted",
+    )
+    closed = status_change(3)
+    closed["interval_status"].update(
+        open_time_utc="2026-10-09T09:03:00Z", state="scheduled_closed",
+        evidence="applicable_trading_schedule",
+    )
+    fake = FakeExport([absent, waiting, closed])
+    fake.schema_version = 4
+    service = _service(repo, fake)
+    app = create_app(ApiDeps(candles=CandleRepository(conn),
+                             instruments=InstrumentRepository(conn), market_import=service))
+    with TestClient(app) as client:
+        assert client.post("/api/v1/market-import/sync").json()["synchronized"] is True
+        rows = client.get("/api/v1/market-import/intervals",
+                          params={"instrument_uid": "uid-1", "interval": "1m"}).json()
+        by_minute = {row["open_time_utc"]: row for row in rows["intervals"]}
+        absent_row = by_minute["2026-10-09T09:00:00Z"]
+        # В архиве — как прислал робот; смысл «у источника нет» не теряется.
+        assert (absent_row["state"], absent_row["robot_state"], absent_row["resolved"]) == (
+            "unresolved", "source_absent", True)
+        waiting_row = by_minute["2026-10-09T09:02:00Z"]
+        assert (waiting_row["robot_state"], waiting_row["resolved"]) == ("unresolved", False)
+        assert by_minute["2026-10-09T09:03:00Z"]["resolved"] is True
+
+        # Свеча той же минуты, полученная позже, импортируется обычной свечой.
+        late = candle_change(4, 1, "101.50")
+        late["candle"]["open_time_utc"] = "2026-10-09T09:00:00Z"
+        fake.events.append(late)
+        assert client.post("/api/v1/market-import/sync").json()["after_id"] == 4
+    assert [c.close for c in CandleRepository(conn).query_page("uid-1", "1m").candles] == [101.5]
+    conn.close()
+
+
+def test_unknown_exported_interval_state_stops_import(tmp_path):
+    _, conn, repo = _setup(tmp_path)
+    raw = status_change(1)
+    raw["interval_status"]["state"] = "source_absent"
+    with pytest.raises(ImportContractError, match="Неизвестное состояние интервала"):
+        _service(repo, FakeExport([raw])).sync_once()
+    assert repo.source_state()["after_id"] == 0
     conn.close()
 
 

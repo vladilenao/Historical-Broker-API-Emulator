@@ -14,6 +14,39 @@ from typing import Any
 
 from src.models import validate_interval
 
+#: Версии ``schema_version`` из ``GET /source`` My Robot, с которыми совместим импорт.
+#: Номер — версия рыночной базы робота; формат ``/changes`` в 3 и 4 не менялся:
+#: 3 — лента расписаний (отдельный ресурс, ``/changes`` прежний), 4 — состояние
+#: «у источника нет», которое в ``/changes`` приходит прежним ``unresolved`` с
+#: доказательством ``source_absent:…`` (``market-data-export``, «Состояние у
+#: источника нет»). Новая версия сначала сверяется с контрактом и добавляется сюда.
+SUPPORTED_EXPORT_SCHEMAS = frozenset({1, 2, 3, 4})
+
+#: Состояния ``/changes``, которые принимает импорт. Новое значение — изменение
+#: контракта My Robot: импорт останавливается, а не трактует его по догадке.
+EXPORTED_INTERVAL_STATES = frozenset({"scheduled_closed", "confirmed_no_trade", "pending",
+                                      "unresolved"})
+#: Префикс доказательства ``unresolved``, за которым робот прячет ``source_absent``.
+SOURCE_ABSENT_EVIDENCE = "source_absent"
+#: Состояния робота, которые разрешают интервал без свечи (``RESOLVED_INTERVAL_STATES``
+#: My Robot без ``received``: полученная свеча приходит как ``candle_upsert``).
+RESOLVED_ROBOT_STATES = frozenset({"scheduled_closed", "confirmed_no_trade", "source_absent"})
+
+
+def robot_state(state: str, evidence: str | None) -> str:
+    """Состояние интервала в терминах My Robot.
+
+    ``source_absent`` (полные ответы источника после всего расписания проверок
+    не содержат свечи) уходит в ``/changes`` как ``unresolved`` с доказательством
+    ``source_absent:checks=…:first=…:last=…``. Для робота такой интервал
+    разрешён; обычный ``unresolved`` — нет.
+    """
+    if state == "unresolved" and evidence is not None and (
+        evidence == SOURCE_ABSENT_EVIDENCE or evidence.startswith(SOURCE_ABSENT_EVIDENCE + ":")
+    ):
+        return SOURCE_ABSENT_EVIDENCE
+    return state
+
 
 class ImportContractError(ValueError):
     """Источник нарушил ожидаемый формат или порядок изменений."""
@@ -107,7 +140,7 @@ class ImportRepository:
 
     def register_source(self, source: dict[str, Any]) -> dict[str, Any]:
         producer_id = _nonempty(source.get("producer_id"), "producer_id")
-        if source.get("schema_version") not in {1, 2}:
+        if source.get("schema_version") not in SUPPORTED_EXPORT_SCHEMAS:
             raise ImportContractError(
                 f"Неподдерживаемая версия схемы экспорта: {source.get('schema_version')!r}"
             )
@@ -227,7 +260,13 @@ class ImportRepository:
                    ORDER BY open_time_utc DESC LIMIT ?""",
                 (instrument_uid, interval, limit),
             ).fetchall()
-        return [dict(row) for row in rows]
+        result = []
+        for row in rows:
+            value = dict(row)
+            value["robot_state"] = robot_state(value["state"], value["evidence"])
+            value["resolved"] = value["robot_state"] in RESOLVED_ROBOT_STATES
+            result.append(value)
+        return result
 
     def conflicts(
         self, instrument_uid: str, interval: str, *, limit: int = 100
@@ -391,7 +430,7 @@ class ImportRepository:
         conn: sqlite3.Connection, producer_id: str, change_id: int, status: dict[str, Any]
     ) -> None:
         state = status.get("state")
-        if state not in {"scheduled_closed", "confirmed_no_trade", "pending", "unresolved"}:
+        if state not in EXPORTED_INTERVAL_STATES:
             raise ImportContractError(f"Неизвестное состояние интервала: {state!r}")
         evidence = _nonempty(status.get("evidence"), "evidence")
         observed_at = _nonempty(status.get("observed_at"), "observed_at")
