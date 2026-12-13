@@ -316,6 +316,25 @@ curl "http://127.0.0.1:8100/api/v1/cluster-bars" -G \
 (Swagger использует проверенный контракт `docs/openapi.yaml`, доступный через
 `/openapi.json`).
 
+### Логи и фоновый запуск
+
+Всё логирование пишется в ротируемый файл `hbroker.log` (по умолчанию
+50 МБ × 5 архивов; настройки `HISTORICAL_BROKER_LOG_MAX_BYTES` и
+`HISTORICAL_BROKER_LOG_BACKUP_COUNT`). Фоновый запуск через nohup **не
+перенаправляйте stderr в файл** — иначе каждая запись продублируется:
+
+```bash
+HISTORICAL_BROKER_LOG_STDERR=false nohup .venv/bin/historical-broker serve \
+    --host 127.0.0.1 --port 8100 >/dev/null 2>&1 &
+```
+
+Если сервер перестал писать логи и отвечать по HTTP, не перезапускайте его
+сразу — сначала снимите дамп стеков всех нитей (печатается в лог):
+
+```bash
+kill -USR1 <pid>
+```
+
 ### Отчёт качества истории
 
 `POST /api/v1/history/data-quality/report` проверяет историю офлайн по типу,

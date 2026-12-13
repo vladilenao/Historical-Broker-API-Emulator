@@ -68,6 +68,32 @@ def test_setup_logging_rotates(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) 
             logging.root.removeHandler(handler)
 
 
+def test_setup_logging_stderr_disabled(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # HISTORICAL_BROKER_LOG_STDERR=false: файл пишется, stderr-хендлера нет —
+    # иначе nohup-перенаправление дублировало бы каждую запись (инцидент 12.12).
+    monkeypatch.setattr(logging_setup, "logs_dir", lambda: tmp_path)
+    monkeypatch.setattr(logging_setup, "HISTORICAL_BROKER_LOG_STDERR", False)
+    for handler in logging.root.handlers[:]:
+        logging.root.removeHandler(handler)
+    logging_setup.setup_logging()
+    try:
+        assert not any(
+            isinstance(handler, logging.StreamHandler)
+            and not isinstance(handler, logging.handlers.RotatingFileHandler)
+            for handler in logging.root.handlers
+        )
+        assert any(
+            isinstance(handler, logging.handlers.RotatingFileHandler)
+            for handler in logging.root.handlers
+        )
+    finally:
+        for handler in logging.root.handlers[:]:
+            handler.close()
+            logging.root.removeHandler(handler)
+
+
 def test_setup_faulthandler_idempotent() -> None:
     assert setup_faulthandler() is True
     assert setup_faulthandler() is True

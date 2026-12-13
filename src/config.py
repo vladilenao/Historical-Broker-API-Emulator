@@ -34,6 +34,7 @@ __all__ = [
     "HISTORICAL_BROKER_PORT",
     "HISTORICAL_BROKER_DB_PATH",
     "HISTORICAL_BROKER_LOG_LEVEL",
+    "HISTORICAL_BROKER_LOG_STDERR",
     "HISTORICAL_BROKER_LOG_MAX_BYTES",
     "HISTORICAL_BROKER_LOG_BACKUP_COUNT",
     "HISTORICAL_BROKER_IMPORT_ENABLED",
@@ -71,6 +72,12 @@ HISTORICAL_BROKER_DB_PATH: Path = default_db_path()
 
 # Логирование.
 HISTORICAL_BROKER_LOG_LEVEL: str = os.getenv("HISTORICAL_BROKER_LOG_LEVEL", "INFO")
+# stderr-хендлер: при запуске через nohup с перенаправлением stderr в файл
+# каждая запись дублировалась бы (hbroker.log + файл перенаправления) —
+# для такого запуска выключите хендлер: HISTORICAL_BROKER_LOG_STDERR=false.
+HISTORICAL_BROKER_LOG_STDERR: bool = os.getenv(
+    "HISTORICAL_BROKER_LOG_STDERR", "true"
+).lower() in {"1", "true", "yes", "on"}
 # Ротация hbroker.log: порог одного файла и число архивов (hbroker.log.1…N).
 HISTORICAL_BROKER_LOG_MAX_BYTES: int = int(
     os.getenv("HISTORICAL_BROKER_LOG_MAX_BYTES", str(50 * 1024 * 1024))
