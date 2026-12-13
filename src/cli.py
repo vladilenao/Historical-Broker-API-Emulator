@@ -18,6 +18,7 @@ from __future__ import annotations
 import argparse
 import json
 import logging
+import os
 import sys
 from datetime import UTC, date, datetime
 
@@ -30,6 +31,7 @@ from src.config import (
     HISTORICAL_BROKER_HOST,
     database_path,
 )
+from src.diagnostics import setup_faulthandler
 from src.errors import EmulatorError
 from src.history.readiness import (
     DEFAULT_LEAD_DAYS,
@@ -196,6 +198,11 @@ def cmd_verify(args) -> int:
 
 
 def cmd_serve(args) -> None:
+    if setup_faulthandler():
+        log.info(
+            "Диагностика клинов: kill -USR1 %d — дамп стеков всех нитей в лог",
+            os.getpid(),
+        )
     runtime = build_runtime(args.db, reset=args.reset_db, allow_import_loss=args.allow_import_loss)
     log.info("Сервер запущен на %s:%d", args.host, args.port)
     uvicorn.run(

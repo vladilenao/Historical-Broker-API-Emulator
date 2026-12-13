@@ -34,6 +34,8 @@ __all__ = [
     "HISTORICAL_BROKER_PORT",
     "HISTORICAL_BROKER_DB_PATH",
     "HISTORICAL_BROKER_LOG_LEVEL",
+    "HISTORICAL_BROKER_LOG_MAX_BYTES",
+    "HISTORICAL_BROKER_LOG_BACKUP_COUNT",
     "HISTORICAL_BROKER_IMPORT_ENABLED",
     "HISTORICAL_BROKER_IMPORT_URL",
     "HISTORICAL_BROKER_IMPORT_TOKEN",
@@ -69,6 +71,11 @@ HISTORICAL_BROKER_DB_PATH: Path = default_db_path()
 
 # Логирование.
 HISTORICAL_BROKER_LOG_LEVEL: str = os.getenv("HISTORICAL_BROKER_LOG_LEVEL", "INFO")
+# Ротация hbroker.log: порог одного файла и число архивов (hbroker.log.1…N).
+HISTORICAL_BROKER_LOG_MAX_BYTES: int = int(
+    os.getenv("HISTORICAL_BROKER_LOG_MAX_BYTES", str(50 * 1024 * 1024))
+)
+HISTORICAL_BROKER_LOG_BACKUP_COUNT: int = int(os.getenv("HISTORICAL_BROKER_LOG_BACKUP_COUNT", "5"))
 
 # Отдельный поток импорта журнала My Robot. Токен не совпадает с TINKOFF_TOKEN.
 HISTORICAL_BROKER_IMPORT_ENABLED: bool = os.getenv(
